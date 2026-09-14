@@ -1,0 +1,81 @@
+/**
+ * Base API client — thin wrapper around fetch that:
+ * - Prepends the backend base URL (configured via VITE_API_URL env var)
+ * - Adds Accept/Content-Type headers
+ * - Throws a structured ApiError on non-2xx responses
+ * - Attaches Authorization token from localStorage when available
+ */
+
+// In dev, use the Vite proxy (/api → http://localhost:8000) to avoid CORS.
+// In production (Docker + Nginx), VITE_API_URL should be set to '' (empty) so
+// Nginx's own /api proxy handles it. Only override if explicitly set.
+export const API_BASE_URL = import.meta.env.VITE_API_URL ?? '/api';
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+function getToken(): string | null {
+  return localStorage.getItem('surv_token');
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    ...(options.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === 'string') {
+        message = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        message = body.detail
+          .map((d: any) => `${d.loc ? d.loc[d.loc.length - 1] + ': ' : ''}${d.msg || JSON.stringify(d)}`)
+          .join('; ');
+      } else if (body.detail) {
+        message = JSON.stringify(body.detail);
+      } else if (body.message) {
+        message = String(body.message);
+      }
+    } catch {
+      // ignore parse errors
+    }
+    throw new ApiError(response.status, message);
+  }
+
+  // Handle 204 No Content
+  if (response.status === 204) {
+    return undefined as unknown as T;
+  }
+
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  get: <T>(path: string) => apiFetch<T>(path),
+  post: <T>(path: string, body: unknown) =>
+    apiFetch<T>(path, { method: 'POST', body: JSON.stringify(body) }),
+  patch: <T>(path: string, body: unknown) =>
+    apiFetch<T>(path, { method: 'PATCH', body: JSON.stringify(body) }),
+  delete: <T = void>(path: string) =>
+    apiFetch<T>(path, { method: 'DELETE' }),
+};

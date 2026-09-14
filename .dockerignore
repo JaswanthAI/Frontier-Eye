@@ -1,0 +1,33 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+ENV/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local data & runtime caches
+surveillance.db
+surveillance.db-shm
+surveillance.db-wal
+runs/
+benchmark_results/
+FE_OSB_results.json
+FE_OSB_FINAL_REPORT.md
+FRONTIER_EYE_V3_EXTRACTION_REPORT.md
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

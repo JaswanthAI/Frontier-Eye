@@ -1,0 +1,8 @@
+path: C:/Users/Jaswanth S/Desktop/FRONTIER V2/dawn
+
+train: images
+val: images
+
+names:
+  0: person
+  1: vehicle
