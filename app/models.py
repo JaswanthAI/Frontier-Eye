@@ -1,7 +1,7 @@
-﻿"""SQLAlchemy ORM models for Frontier Eye surveillance platform."""
+"""SQLAlchemy ORM models for Frontier Eye surveillance platform."""
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Boolean, DateTime, Float, Integer, String, Text
+    Boolean, DateTime, Float, Integer, String, Text, Index
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from .database import Base
@@ -74,6 +74,7 @@ class Camera(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alerts_created_at", "created_at"), Index("ix_alerts_status_created", "status", "created_at"))
 
     id: Mapped[str] = mapped_column(String(30), primary_key=True)
     severity: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
@@ -176,6 +177,7 @@ class SuspectVehicle(Base):
 
 class Incident(Base):
     __tablename__ = "incidents"
+    __table_args__ = (Index("ix_incidents_created_at", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(30), primary_key=True)
     threat_type: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -257,3 +259,24 @@ class Timetable(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class PersonRecord(Base):
+    __tablename__ = "person_records"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    details: Mapped[str] = mapped_column(Text, default="")
+    image_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    embedding: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class FaceObservation(Base):
+    __tablename__ = "face_observations"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    camera_id: Mapped[str] = mapped_column(String(20), index=True)
+    image_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    embedding: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

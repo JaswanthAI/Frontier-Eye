@@ -20,7 +20,7 @@ export const LiveSurveillancePage: React.FC = () => {
   const {
     cameras, soundEnabled, setSoundEnabled,
     gridSize, setGridSize, togglePinCamera,
-    setCurrentPage
+    setCurrentPage, isLoading
   } = useSurveillance();
 
   const [search, setSearch] = useState('');
@@ -31,8 +31,11 @@ export const LiveSurveillancePage: React.FC = () => {
   const alarmRef = useRef<HTMLAudioElement | null>(null);
 
   const filtered = cameras.filter(c => {
-    const q = search.toLowerCase();
-    const matchSearch = !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || c.sector.toLowerCase().includes(q);
+    const q = (search || '').toLowerCase().trim();
+    const matchSearch = !q || 
+      (c.name || '').toLowerCase().includes(q) || 
+      (c.id || '').toLowerCase().includes(q) || 
+      (c.sector || '').toLowerCase().includes(q);
     const matchSector = sectorFilter === 'all' || c.sector === sectorFilter;
     const matchStatus = statusFilter === 'all' || c.status === statusFilter;
     return matchSearch && matchSector && matchStatus;
@@ -153,7 +156,7 @@ export const LiveSurveillancePage: React.FC = () => {
           className="px-3 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-xs text-slate-300 focus:outline-none focus:border-cyan-500/50"
         >
           <option value="all">All Sectors</option>
-          {SECTORS.map(s => <option key={s} value={s}>{s.split(' - ')[1]}</option>)}
+          {SECTORS.map(s => <option key={s} value={s}>{(s || '').split(' - ')[1] || s}</option>)}
         </select>
 
         <select
@@ -173,7 +176,12 @@ export const LiveSurveillancePage: React.FC = () => {
 
       {/* Camera Grid */}
       <div className={`flex-1 grid ${getGridCols()} gap-3 overflow-y-auto min-h-0`}>
-        {visibleCams.length === 0 ? (
+        {isLoading ? (
+          <div className="col-span-full flex flex-col items-center justify-center gap-4 py-20 text-slate-500">
+            <RefreshCw className="w-8 h-8 animate-spin text-cyan-500" />
+            <div className="text-sm">Loading camera status?</div>
+          </div>
+        ) : visibleCams.length === 0 ? (
           <div className="col-span-full flex flex-col items-center justify-center gap-4 py-20 text-slate-500">
             <Radio className="w-12 h-12 text-slate-700" />
             <div className="text-sm">No cameras match the current filters</div>

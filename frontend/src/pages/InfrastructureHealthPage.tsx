@@ -50,13 +50,13 @@ export const InfrastructureHealthPage: React.FC = () => {
   };
 
   const cards = [
-    { title: 'Signal Loss / Power Disconnect', count: issues.filter(i => i.severity === 'Critical' && i.issue.toLowerCase().includes('signal')).length || issues.filter(i => i.severity === 'Critical').length, severity: 'Critical', icon: WifiOff, color: 'text-red-400 border-red-500/40 bg-red-950/20' },
+    { title: 'Signal Loss / Power Disconnect', count: issues.filter(i => i.severity === 'Critical' && (i.issue || '').toLowerCase().includes('signal')).length || issues.filter(i => i.severity === 'Critical').length, severity: 'Critical', icon: WifiOff, color: 'text-red-400 border-red-500/40 bg-red-950/20' },
     { title: 'Camera Disconnections', count: issues.filter(i => i.status === 'Active' && i.severity === 'Critical').length, severity: 'Critical', icon: Network, color: 'text-red-400 border-red-500/40 bg-red-950/20' },
-    { title: 'Optical Lens Blockage', count: issues.filter(i => i.issue.toLowerCase().includes('obstruct') || i.issue.toLowerCase().includes('block')).length, severity: 'High', icon: EyeOff, color: 'text-amber-400 border-amber-500/40 bg-amber-950/20' },
-    { title: 'Suspected Physical Damage', count: issues.filter(i => i.issue.toLowerCase().includes('damage')).length, severity: 'Critical', icon: AlertOctagon, color: 'text-red-400 border-red-500/40 bg-red-950/20' },
+    { title: 'Optical Lens Blockage', count: issues.filter(i => (i.issue || '').toLowerCase().includes('obstruct') || (i.issue || '').toLowerCase().includes('block')).length, severity: 'High', icon: EyeOff, color: 'text-amber-400 border-amber-500/40 bg-amber-950/20' },
+    { title: 'Suspected Physical Damage', count: issues.filter(i => (i.issue || '').toLowerCase().includes('damage')).length, severity: 'Critical', icon: AlertOctagon, color: 'text-red-400 border-red-500/40 bg-red-950/20' },
     { title: 'Low Video Quality / Bitrate', count: issues.filter(i => i.severity === 'Medium').length, severity: 'Medium', icon: Activity, color: 'text-amber-400 border-amber-500/40 bg-amber-950/20' },
-    { title: 'High Network Latency (>150ms)', count: issues.filter(i => i.issue.toLowerCase().includes('packet') || i.issue.toLowerCase().includes('latency')).length, severity: 'Medium', icon: Gauge, color: 'text-cyan-400 border-cyan-500/40 bg-cyan-950/20' },
-    { title: 'FPS Degradation (<15 FPS)', count: issues.filter(i => i.issue.toLowerCase().includes('fps') || i.issue.toLowerCase().includes('frame')).length, severity: 'Medium', icon: Activity, color: 'text-cyan-400 border-cyan-500/40 bg-cyan-950/20' },
+    { title: 'High Network Latency (>150ms)', count: issues.filter(i => (i.issue || '').toLowerCase().includes('packet') || (i.issue || '').toLowerCase().includes('latency')).length, severity: 'Medium', icon: Gauge, color: 'text-cyan-400 border-cyan-500/40 bg-cyan-950/20' },
+    { title: 'FPS Degradation (<15 FPS)', count: issues.filter(i => (i.issue || '').toLowerCase().includes('fps') || (i.issue || '').toLowerCase().includes('frame')).length, severity: 'Medium', icon: Activity, color: 'text-cyan-400 border-cyan-500/40 bg-cyan-950/20' },
     { title: 'Storage System Array', count: '90 Days', severity: 'Optimal', icon: HardDrive, color: 'text-emerald-400 border-emerald-500/40 bg-emerald-950/20' },
   ];
 
@@ -217,7 +217,7 @@ export const InfrastructureHealthPage: React.FC = () => {
                     {iss.cameraId}
                   </td>
                   <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                    {iss.sector.split(' - ')[0]}
+                    {(iss.sector || 'Unknown').split(' - ')[0]}
                   </td>
                   <td className="py-2.5 px-3 font-semibold text-slate-100">
                     {iss.issue}

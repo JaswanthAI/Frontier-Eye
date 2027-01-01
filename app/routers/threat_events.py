@@ -1,4 +1,4 @@
-﻿"""Threat Events API — cross-region movement detection events."""
+"""Threat Events API — cross-region movement detection events."""
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,11 +37,30 @@ async def count_threat_events(
     event_status: str | None = Query(default=None, alias="status"),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(func.count()).select_from(ThreatEvent)
+    total = await db.scalar(select(func.count()).select_from(ThreatEvent)) or 0
+    active = await db.scalar(
+        select(func.count()).select_from(ThreatEvent).where(ThreatEvent.status.in_(["ACTIVE", "DETECTED", "NEW"]))
+    ) or 0
+    critical = await db.scalar(
+        select(func.count()).select_from(ThreatEvent).where(ThreatEvent.severity == "CRITICAL")
+    ) or 0
+    high = await db.scalar(
+        select(func.count()).select_from(ThreatEvent).where(ThreatEvent.severity == "HIGH")
+    ) or 0
+
     if event_status:
-        stmt = stmt.where(ThreatEvent.status == event_status)
-    count = await db.scalar(stmt) or 0
-    return {"count": count}
+        stmt = select(func.count()).select_from(ThreatEvent).where(ThreatEvent.status == event_status)
+        count = await db.scalar(stmt) or 0
+    else:
+        count = total
+
+    return {
+        "count": count,
+        "total": total,
+        "active": active,
+        "critical": critical,
+        "high": high,
+    }
 
 
 @router.get("/{event_id}", response_model=ThreatEventRead)

@@ -1,4 +1,6 @@
-import React, { useState, useRef, useCallback } from 'react';
+import { FaceRecords } from '../components/common/FaceRecords';
+import { apiAssetUrl, apiFetch, API_BASE_URL } from '../api/apiClient';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
   ScanFace, UploadCloud, CheckCircle2, AlertTriangle, Camera,
   MapPin, Clock, X, Search, User, FileImage, Loader2
@@ -6,6 +8,7 @@ import {
 
 interface MatchResult {
   id: string;
+  name?: string;
   trackingId: string;
   cameraId: string;
   cameraName: string;
@@ -26,7 +29,7 @@ interface MatchResponse {
   processing_time_ms: number;
 }
 
-const API_BASE = '/api';
+const API_BASE = API_BASE_URL;
 
 export const PersonMatchingPage: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -36,6 +39,20 @@ export const PersonMatchingPage: React.FC = () => {
   const [results, setResults] = useState<MatchResult[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [meta, setMeta] = useState<{ total_checked: number; processing_time_ms: number; match_threshold: number } | null>(null);
+  const [faceIndex, setFaceIndex] = useState<number | null>(null);
+  const [faces, setFaces] = useState<{ index: number; preview: string }[]>([]);
+  const [detecting, setDetecting] = useState(false);
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
+  const detectFaces = async () => {
+    if (!selectedFile) return;
+    setDetecting(true); setError(null);
+    try {
+      const body = new FormData(); body.append('file', selectedFile);
+      const found = await apiFetch<{ index: number; preview: string }[]>('/persons/faces', { method: 'POST', body });
+      setFaces(found); setFaceIndex(found.length === 1 ? 0 : null);
+    } catch (e) { setError(e instanceof Error ? e.message : 'Face detection failed'); }
+    finally { setDetecting(false); }
+  };
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFile = (file: File) => {
@@ -50,6 +67,7 @@ export const PersonMatchingPage: React.FC = () => {
     setError(null);
     setResults(null);
     setSelectedFile(file);
+    setFaceIndex(null); setFaces([]);
     const url = URL.createObjectURL(file);
     setPreviewUrl(url);
   };
@@ -81,6 +99,7 @@ export const PersonMatchingPage: React.FC = () => {
     try {
       const fd = new FormData();
       fd.append('file', selectedFile);
+      if (faceIndex !== null) fd.append('face_index', String(faceIndex));
       const token = localStorage.getItem('surv_token');
       const res = await fetch(`${API_BASE}/persons/match`, {
         method: 'POST',
@@ -180,6 +199,8 @@ export const PersonMatchingPage: React.FC = () => {
             )}
           </div>
 
+          <button disabled={!selectedFile || detecting} onClick={() => void detectFaces()} className="text-sm text-violet-400 disabled:opacity-40">{detecting ? 'Detecting faces...' : 'Detect / select face'}</button>
+          <div className="flex gap-2">{faces.map(face => <button key={face.index} aria-label={`Select face ${face.index + 1}`} onClick={() => setFaceIndex(face.index)} className={`border-2 rounded ${faceIndex === face.index ? 'border-violet-400' : 'border-slate-700'}`}><img src={face.preview} alt={`Face ${face.index + 1}`} className="w-16 h-16 object-cover" /></button>)}</div>
           {error && (
             <div className="px-3.5 py-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -210,7 +231,7 @@ export const PersonMatchingPage: React.FC = () => {
                 <div className="text-[10px]">Processing Time</div>
               </div>
               <div className="text-center">
-                <div className="text-slate-200 font-semibold font-mono">{(meta.match_threshold * 100).toFixed(0)}%</div>
+                <div className="text-slate-200 font-semibold font-mono">{((meta.match_threshold ?? 0.6) * 100).toFixed(0)}%</div>
                 <div className="text-[10px]">Threshold</div>
               </div>
             </div>
@@ -238,7 +259,7 @@ export const PersonMatchingPage: React.FC = () => {
             <div className="h-64 rounded-xl border border-dashed border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-500">
               <CheckCircle2 className="w-10 h-10 text-emerald-500/50" />
               <div className="text-sm">No matches found in detection records</div>
-              <div className="text-xs text-slate-600">The subject was not detected on any active camera</div>
+              <div className="text-xs text-slate-600">No stored face met the matching threshold</div>
             </div>
           ) : (
             <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
@@ -253,7 +274,7 @@ export const PersonMatchingPage: React.FC = () => {
                       {r.matchType}
                     </span>
                     <span className="text-xs font-mono font-bold text-slate-200">
-                      {(r.confidence * 100).toFixed(1)}% confidence
+                      {(r.confidence * 100).toFixed(1)}% similarity
                     </span>
                   </div>
 
@@ -264,6 +285,12 @@ export const PersonMatchingPage: React.FC = () => {
                     />
                   </div>
 
+                  {r.snapshotUrl ? (
+                    <img src={apiAssetUrl(r.snapshotUrl)} alt="Matched face" className="w-16 h-16 object-cover rounded mb-2" />
+                  ) : (
+                    <div className="w-16 h-16 rounded mb-2 bg-slate-800 text-[10px] text-slate-500 flex items-center justify-center text-center px-1">Image unavailable</div>
+                  )}
+                  {r.name && <div className="text-sm mb-2">{r.name}</div>}
                   <div className="space-y-1.5 text-xs text-slate-400">
                     <div className="flex items-center gap-2">
                       <Camera className="w-3.5 h-3.5 shrink-0" />
@@ -290,6 +317,7 @@ export const PersonMatchingPage: React.FC = () => {
           )}
         </div>
       </div>
+      <FaceRecords file={selectedFile} faceIndex={faceIndex} />
     </div>
   );
 };

@@ -153,9 +153,11 @@ export const BorderMonitoringPage: React.FC = () => {
             </div>
 
             <div className="space-y-2.5">
-              {activeTargets.map(tgt => (
+              {activeTargets.map((tgt, index) => (
                 <div 
-                  key={tgt.id}
+                  // Multiple retained threat events can refer to one tracker.
+                  // Keep each event row stable instead of colliding on “Track #n”.
+                  key={`${tgt.id}-${index}`}
                   onClick={() => {
                     if (tgt.id === 'P-1042') {
                       setSelectedIncidentId('INC-2026-00421');

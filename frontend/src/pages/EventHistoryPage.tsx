@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import { alertsApi } from '../api/alertsApi';
+import React, { useState, useEffect } from 'react';
 import { useSurveillance } from '../context/SurveillanceContext';
 import { 
   History, 
@@ -39,31 +40,35 @@ export const EventHistoryPage: React.FC = () => {
   const [dateRange, setDateRange] = useState('Today (Past 24h)');
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
-  const initialEvents: EventLogItem[] = [
-    { id: 'EV-2026-9042', timestamp: '14:32:18', eventType: 'Unauthorized Border Crossing', camera: 'Surveillance Unit 024', cameraId: 'CAM-024', location: 'Perimeter Fence Point 9', sector: 'Sector 7', objectId: 'P-1042', confidence: 96.8, severity: 'CRITICAL', status: 'DISPATCHED' },
-    { id: 'EV-2026-9041', timestamp: '14:30:05', eventType: 'Intrusion Detected', camera: 'Surveillance Unit 004', cameraId: 'CAM-004', location: 'High Altitude Ridge Point 5', sector: 'Sector 4', objectId: 'P-1108', confidence: 94.3, severity: 'CRITICAL', status: 'DISPATCHED' },
-    { id: 'EV-2026-9040', timestamp: '14:26:40', eventType: 'Loitering Detected', camera: 'Surveillance Unit 018', cameraId: 'CAM-018', location: 'Eastern Gate Point 3', sector: 'Sector 5', objectId: 'P-0941', confidence: 89.2, severity: 'HIGH', status: 'LOGGED' },
-    { id: 'EV-2026-9039', timestamp: '14:25:12', eventType: 'Unauthorized Vehicle', camera: 'Surveillance Unit 024', cameraId: 'CAM-024', location: 'Perimeter Fence Point 9', sector: 'Sector 7', objectId: 'V-028', confidence: 91.2, severity: 'HIGH', status: 'DISPATCHED' },
-    { id: 'EV-2026-9038', timestamp: '14:23:00', eventType: 'Camera Disconnected', camera: 'Surveillance Unit 042', cameraId: 'CAM-042', location: 'River Boundary Point 11', sector: 'Sector 2', objectId: 'SYSTEM', confidence: 100.0, severity: 'CRITICAL', status: 'LOGGED' },
-    { id: 'EV-2026-9037', timestamp: '14:18:22', eventType: 'Abandoned Object', camera: 'Surveillance Unit 003', cameraId: 'CAM-003', location: 'Valley Pass Point 4', sector: 'Sector 3', objectId: 'OBJ-99', confidence: 76.4, severity: 'MEDIUM', status: 'RESOLVED' },
-    { id: 'EV-2026-9036', timestamp: '14:11:05', eventType: 'Camera Blocked', camera: 'Surveillance Unit 058', cameraId: 'CAM-058', location: 'Buffer Zone Alpha Point 8', sector: 'Sector 6', objectId: 'SYSTEM', confidence: 88.5, severity: 'MEDIUM', status: 'RESOLVED' },
-    { id: 'EV-2026-9035', timestamp: '14:02:49', eventType: 'Unusual Movement', camera: 'Surveillance Unit 011', cameraId: 'CAM-011', location: 'Valley Pass Point 12', sector: 'Sector 3', objectId: 'V-044', confidence: 82.1, severity: 'LOW', status: 'RESOLVED' },
-    { id: 'EV-2026-9034', timestamp: '13:45:10', eventType: 'Person of Interest Match', camera: 'Surveillance Unit 024', cameraId: 'CAM-024', location: 'Perimeter Fence Point 9', sector: 'Sector 7', objectId: 'P-1042', confidence: 94.6, severity: 'CRITICAL', status: 'DISPATCHED' },
-    { id: 'EV-2026-9033', timestamp: '13:22:45', eventType: 'Authorized Patrol Checkin', camera: 'Surveillance Unit 001', cameraId: 'CAM-001', location: 'North Outpost Point 1', sector: 'Sector 1', objectId: 'P-089', confidence: 98.4, severity: 'LOW', status: 'RESOLVED' },
-  ];
+  const [initialEvents, setEvents] = useState<EventLogItem[]>([]);
+  const [page, setPage] = useState(0);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    alertsApi.list({skip: page * 50, limit: 50}).then(rows => {
+      if (!cancelled) setEvents(rows.map(a => ({id: a.id, timestamp: a.timestamp || a.createdAt || '', eventType: a.alertType,
+        camera: a.camera, cameraId: a.cameraId, location: a.location, sector: a.sector, objectId: a.trackingId || '',
+        confidence: a.confidence <= 1 ? a.confidence * 100 : a.confidence, severity: a.severity,
+        status: a.status === 'RESOLVED' ? 'RESOLVED' : a.status === 'ACTIVE' ? 'LOGGED' : 'DISPATCHED'})));
+    }).catch(e => { if (!cancelled) setError(e.message); }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [page, revision]);
 
   const filtered = initialEvents.filter(ev => {
     if (selectedType !== 'ALL' && ev.eventType !== selectedType) return false;
     if (selectedSector !== 'ALL' && ev.sector !== selectedSector) return false;
     if (selectedSeverity !== 'ALL' && ev.severity !== selectedSeverity) return false;
     if (search.trim()) {
-      const q = search.toLowerCase();
+      const q = search.toLowerCase().trim();
       return (
-        ev.id.toLowerCase().includes(q) ||
-        ev.eventType.toLowerCase().includes(q) ||
-        ev.camera.toLowerCase().includes(q) ||
-        ev.location.toLowerCase().includes(q) ||
-        ev.objectId.toLowerCase().includes(q)
+        (ev.id || '').toLowerCase().includes(q) ||
+        (ev.eventType || '').toLowerCase().includes(q) ||
+        (ev.camera || '').toLowerCase().includes(q) ||
+        (ev.location || '').toLowerCase().includes(q) ||
+        (ev.objectId || '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -88,6 +93,10 @@ export const EventHistoryPage: React.FC = () => {
 
   return (
     <div className="space-y-4 font-sans select-none">
+      <div className="flex gap-4 text-xs"><button disabled={page === 0} onClick={() => setPage(n => n - 1)}>Previous</button><span>Page {page + 1}</span><button disabled={initialEvents.length < 50} onClick={() => setPage(n => n + 1)}>Next</button></div>
+      {loading && <p role="status">Loading event history...</p>}
+      {error && <p role="alert">{error} <button onClick={() => {setError(''); setRevision(n => n + 1);}}>Retry</button></p>}
+      {!loading && !error && initialEvents.length === 0 && <p>No recorded events.</p>}
       {/* Notice Banner */}
       {exportNotice && (
         <div className="p-3 bg-cyan-950/90 border border-cyan-400 text-cyan-300 rounded-lg font-mono text-xs flex items-center justify-between animate-in fade-in shadow-lg">
@@ -220,7 +229,7 @@ export const EventHistoryPage: React.FC = () => {
                   <td className="py-2.5 px-3 text-right whitespace-nowrap">
                     <button
                       onClick={() => {
-                        setSelectedIncidentId('INC-2026-00421');
+                        setSelectedIncidentId(ev.id);
                         setCurrentPage('incident-investigation');
                       }}
                       className="px-2 py-1 bg-[rgba(255,255,255,0.07)] hover:bg-[rgba(255,255,255,0.06)] text-cyan-400 rounded text-[10px] transition-colors"

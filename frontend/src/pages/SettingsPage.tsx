@@ -18,8 +18,8 @@ export const SettingsPage: React.FC = () => {
   const { user } = useAuth();
   const { theme, setTheme } = useTheme();
 
-  const [alarmVolume, setAlarmVolume] = useState(0.85);
-  const [alarmCooldown, setAlarmCooldown] = useState(6);
+  const [alarmVolume, setAlarmVolume] = useState(() => Number(localStorage.getItem('surv_alarm_volume') ?? 0.85));
+  const [alarmCooldown, setAlarmCooldown] = useState(() => Number(localStorage.getItem('surv_alarm_cooldown') ?? 6));
   const [testStatus, setTestStatus] = useState<'idle' | 'playing' | 'done'>('idle');
   const [saved, setSaved] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -40,6 +40,8 @@ export const SettingsPage: React.FC = () => {
   };
 
   const handleSave = () => {
+    localStorage.setItem('surv_alarm_volume', String(alarmVolume));
+    localStorage.setItem('surv_alarm_cooldown', String(alarmCooldown));
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -199,32 +201,6 @@ export const SettingsPage: React.FC = () => {
               </span>
             )}
           </div>
-        </div>
-      </div>
-
-      {/* System Info */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50 overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <img src="/logo.png" alt="Frontier Eye" className="w-5 h-5 rounded object-cover border border-cyan-500/20" />
-            <span className="text-sm font-semibold text-slate-200">System Information</span>
-          </div>
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">Frontier Eye V3</span>
-        </div>
-        <div className="p-5 grid grid-cols-2 gap-3 text-xs">
-          {[
-            { label: 'Operator', value: user?.callsign ?? 'Commander Vance' },
-            { label: 'Role', value: user?.role ?? 'Security Administrator' },
-            { label: 'Clearance', value: user?.clearance ?? 'Level 4 // Top Secret' },
-            { label: 'Station', value: user?.station ?? 'Central Border SOC - HQ' },
-            { label: 'Camera Nodes', value: `${cameras.length} registered` },
-            { label: 'Backend', value: 'FastAPI + YOLOv8 + ArcFace + DirectShow 1280x720' },
-          ].map(item => (
-            <div key={item.label} className="flex flex-col gap-0.5">
-              <div className="text-slate-500">{item.label}</div>
-              <div className="text-slate-200 font-medium truncate">{item.value}</div>
-            </div>
-          ))}
         </div>
       </div>
 

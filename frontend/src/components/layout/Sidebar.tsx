@@ -276,6 +276,8 @@ export const Sidebar: React.FC = () => {
                   return (
                     <button
                       key={item.id}
+                      id={`nav-${item.id}`}
+                      data-nav={item.id}
                       onClick={() => setCurrentPage(item.id)}
                       title={collapsed ? item.label : undefined}
                       className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all group ${

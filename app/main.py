@@ -1,6 +1,10 @@
 """FastAPI application entrypoint — Frontier Eye."""
 import logging
 import os
+import asyncio
+import time
+import socket
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,42 +26,64 @@ logging.basicConfig(
 )
 
 
+def _camera_port_reachable(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port or (554 if parsed.scheme in {"rtsp", "rtsps"} else 443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((parsed.hostname, port), timeout=0.5):
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+async def _monitor_configured_cameras(stop_event: asyncio.Event) -> None:
+    """Start workers only for reachable sources; keep checking offline cameras."""
+    from sqlalchemy import select as sa_select
+    from .database import AsyncSessionLocal
+    from .models import Camera
+    from .stream_manager import stream_manager
+    from .routers.cameras import _start_rtsp_worker
+    while not stop_event.is_set():
+        try:
+            async with AsyncSessionLocal() as session:
+                all_cams = list(await session.scalars(sa_select(Camera)))
+            for cam in all_cams:
+                if cam.id == "CAM-001" or stream_manager.is_connected(cam.id):
+                    continue
+                raw_url = (cam.stream_url or cam.rtsp_url or "").strip()
+                if not raw_url:
+                    continue
+                if await asyncio.to_thread(_camera_port_reachable, raw_url):
+                    _start_rtsp_worker(cam)
+                else:
+                    logger.debug("[camera-monitor] %s source is unreachable; worker remains idle", cam.id)
+        except Exception as exc:
+            logger.warning("[camera-monitor] Probe cycle failed: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=15.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    try:
-        from .seed import seed as run_seed
-        await run_seed()
-    except Exception as exc:
-        logger.warning("Auto-seed failed (non-fatal): %s", exc)
     await vision_worker.start()
-
-    # Auto-boot RTSP stream workers for all cameras that have a stream URL stored in DB
-    try:
-        from sqlalchemy import select as sa_select
-        from .database import AsyncSessionLocal
-        from .models import Camera
-        from .stream_manager import stream_manager
-        from .routers.cameras import _build_rtsp_url
-        async with AsyncSessionLocal() as session:
-            result = await session.scalars(sa_select(Camera))
-            all_cams = list(result)
-        booted = 0
-        for cam in all_cams:
-            if cam.id == "CAM-001":
-                continue
-            raw_url = (cam.stream_url or cam.rtsp_url or "").strip()
-            if raw_url:
-                eff_url = _build_rtsp_url(raw_url, cam.stream_username or "", cam.stream_password or "")
-                stream_manager.reconnect(cam.id, eff_url)
-                booted += 1
-        if booted:
-            logger.info("[startup] Booted RTSP stream workers for %d camera(s) from DB.", booted)
-    except Exception as exc:
-        logger.warning("[startup] RTSP auto-boot failed (non-fatal): %s", exc)
+    camera_monitor_stop = asyncio.Event()
+    camera_monitor_task = asyncio.create_task(
+        _monitor_configured_cameras(camera_monitor_stop), name="camera-connectivity-monitor"
+    )
 
     yield
+    camera_monitor_stop.set()
+    camera_monitor_task.cancel()
+    await asyncio.gather(camera_monitor_task, return_exceptions=True)
+    from .stream_manager import stream_manager
+    await asyncio.to_thread(stream_manager.stop_all)
     await vision_worker.stop()
+    from .workers import ocr_jobs, face_jobs
+    await asyncio.to_thread(ocr_jobs.stop)
+    await asyncio.to_thread(face_jobs.stop)
     await close_db()
 
 
@@ -67,6 +93,17 @@ app = FastAPI(
     lifespan=lifespan,
     description="Frontier Eye REST API — cameras, alerts, incidents, detections, vehicles, threat events & streaming.",
 )
+
+
+@app.middleware("http")
+async def response_timing(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed = (time.perf_counter() - start) * 1000
+    response.headers["Server-Timing"] = f"app;dur={elapsed:.1f}"
+    if elapsed > 500:
+        logger.warning("Slow request %s %s %.1fms", request.method, request.url.path, elapsed)
+    return response
 
 # CORS
 origins = settings.allowed_origins

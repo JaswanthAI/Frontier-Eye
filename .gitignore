@@ -55,3 +55,24 @@ runs/
 
 # Benchmark output artifacts
 benchmark_results/
+
+# Runtime database sidecars, backups, and sensitive captures (privacy/security)
+*.db-shm
+*.db-wal
+*.pre-audit.db
+app/static/faces/
+app/static/snapshots/
+
+# Scratch / diagnostic artifacts and duplicate backups
+Frontier_Eye_cdxF*/
+.freebuff/
+scratch_*
+anpr_test_result.json
+api_qa_results.json
+audit-*.json
+debug_frame.jpg
+droidcam_test.jpg
+laptop_cam_test.jpg
+phone_screen*.png
+snapshot_test.jpg
+test_*.jpg

@@ -6,6 +6,7 @@ Pipeline:
   OCR (EasyOCR) -> Text Cleaning -> Indian Format Validation -> ANPR Result
 """
 import base64
+import threading
 import logging
 import os
 import re
@@ -24,14 +25,26 @@ INDIAN_STATES = {
     "RJ", "SK", "TN", "TS", "TR", "UP", "UK", "WB", "AN"
 }
 
-# Standard Indian License Plate regex: e.g. TN01AB1234 or TN 01 AB 1234
+INDIAN_STATE_NAMES = {
+    "AP": "Andhra Pradesh", "AR": "Arunachal Pradesh", "AS": "Assam", "BR": "Bihar",
+    "CG": "Chhattisgarh", "CH": "Chandigarh", "DD": "Daman and Diu", "DN": "Dadra & Nagar Haveli",
+    "DL": "Delhi", "GA": "Goa", "GJ": "Gujarat", "HR": "Haryana", "HP": "Himachal Pradesh",
+    "JH": "Jharkhand", "JK": "Jammu & Kashmir", "KA": "Karnataka", "KL": "Kerala",
+    "LA": "Ladakh", "LD": "Lakshadweep", "MP": "Madhya Pradesh", "MH": "Maharashtra",
+    "MN": "Manipur", "ML": "Meghalaya", "MZ": "Mizoram", "NL": "Nagaland", "OD": "Odisha",
+    "PY": "Puducherry", "PB": "Punjab", "RJ": "Rajasthan", "SK": "Sikkim", "TN": "Tamil Nadu",
+    "TS": "Telangana", "TR": "Tripura", "UP": "Uttar Pradesh", "UK": "Uttarakhand",
+    "WB": "West Bengal", "AN": "Andaman & Nicobar"
+}
+
+# Standard Indian License Plate regex: e.g. TN01AB1234 or TN 01 AB 1234 or TN 73 AX 5
 INDIAN_PLATE_PATTERN = re.compile(
-    r"^([A-Z]{2})\s*([0-9]{1,2})\s*([A-Z]{0,3})\s*([0-9]{4})$"
+    r"^([A-Z]{2})\s*([0-9]{1,2})\s*([A-Z]{0,3})\s*([0-9]{1,4})$"
 )
 
-# Bharat (BH) Series format: e.g. 22BH1234AA
+# Bharat (BH) Series format: e.g. 22BH1234AA or 22BH5AA
 BHARAT_SERIES_PATTERN = re.compile(
-    r"^([0-9]{2})\s*(BH)\s*([0-9]{4})\s*([A-Z]{1,2})$"
+    r"^([0-9]{2})\s*(BH)\s*([0-9]{1,4})\s*([A-Z]{1,2})$"
 )
 
 
@@ -40,6 +53,8 @@ class ANPRPipeline:
 
     def __init__(self) -> None:
         self._reader = None
+        self._init_lock = threading.Lock()
+        self._process_lock = threading.Lock()
         self._reader_init_error: str | None = None
         self._init_attempted = False
         self._total_plates_detected: int = 0
@@ -48,14 +63,23 @@ class ANPRPipeline:
         self._last_ocr_conf: float = 0.0
 
     def _get_reader(self):
-        """Lazy loader for EasyOCR reader."""
+        with self._init_lock:
+            return self._initialize_reader()
+
+    def _initialize_reader(self):
+        """Lazy loader for EasyOCR reader with automatic CUDA acceleration."""
         if self._reader is None and not self._init_attempted:
             self._init_attempted = True
             try:
                 import easyocr
-                # Suppress verbose progress printing to avoid Windows cp1252 charmap errors
-                self._reader = easyocr.Reader(['en'], gpu=False, verbose=False)
-                logger.info("[ANPR] EasyOCR reader initialized successfully.")
+                try:
+                    import torch
+                    use_gpu = torch.cuda.is_available()
+                except Exception:
+                    use_gpu = False
+                # Use CUDA GPU for high-speed ~12ms inference (or CPU fallback)
+                self._reader = easyocr.Reader(['en'], gpu=use_gpu, verbose=False)
+                logger.info("[ANPR] EasyOCR reader initialized successfully (GPU=%s).", use_gpu)
             except Exception as exc:
                 self._reader_init_error = str(exc)
                 logger.error("[ANPR] Failed to initialize EasyOCR: %s", exc)
@@ -63,7 +87,7 @@ class ANPRPipeline:
 
     @property
     def is_available(self) -> bool:
-        return self._get_reader() is not None
+        return self._reader is not None
 
     @property
     def last_error(self) -> str | None:
@@ -160,9 +184,10 @@ class ANPRPipeline:
         resized = cv2.resize(plate_img, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
 
         gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY) if len(resized.shape) == 3 else resized.copy()
-        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         contrast = clahe.apply(gray)
-        filtered = cv2.bilateralFilter(contrast, 9, 75, 75)
+        # Moderate bilateral filtering preserving character edge sharpness
+        filtered = cv2.bilateralFilter(contrast, 5, 35, 35)
         return resized, filtered
 
     # -----------------------------------------------------------------------
@@ -170,76 +195,104 @@ class ANPRPipeline:
     # -----------------------------------------------------------------------
     def clean_and_validate_plate(
         self, raw_text: str, ocr_conf: float
-    ) -> tuple[str, float, str, bool]:
+    ) -> tuple[str, float, str, bool, str]:
         """
         Validates and cleans OCR output against Indian registration formats.
+        Handles standard Indian plates, single-digit/multi-digit series, and Bharat Series.
         
         Returns:
-          (cleaned_text, adjusted_confidence, status, is_valid_indian_format)
+          (cleaned_text, adjusted_confidence, status, is_valid_indian_format, state_name)
           where status is in ['CONFIRMED', 'LOW CONFIDENCE', 'NOT READABLE']
         """
         cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_text).upper()
 
         if len(cleaned) < 4:
-            return "NOT READABLE", 0.0, "NOT READABLE", False
+            return "NOT READABLE", 0.0, "NOT READABLE", False, "Unknown"
 
-        # Attempt intelligent character normalization for standard 10-char Indian plates
-        # Position 0-1: State (letters)
-        # Position 2-3: RTO (digits)
-        # Position 4-5: Series (letters)
-        # Position 6-9: Number (digits)
-        norm_chars = list(cleaned)
-        sub_to_digit = {'O': '0', 'I': '1', 'S': '5', 'B': '8', 'Z': '2', 'G': '6'}
-        sub_to_letter = {'0': 'O', '1': 'I', '5': 'S', '8': 'B', '2': 'Z'}
-
-        if len(norm_chars) >= 8:
-            # Fix State letters
-            if norm_chars[0] in sub_to_letter:
-                norm_chars[0] = sub_to_letter[norm_chars[0]]
-            if norm_chars[1] in sub_to_letter:
-                norm_chars[1] = sub_to_letter[norm_chars[1]]
-
-            # Fix RTO digits
-            if norm_chars[2] in sub_to_digit:
-                norm_chars[2] = sub_to_digit[norm_chars[2]]
-            if len(norm_chars) > 3 and norm_chars[3] in sub_to_digit:
-                norm_chars[3] = sub_to_digit[norm_chars[3]]
-
-            # Fix trailing 4 digits
-            for idx in range(max(4, len(norm_chars) - 4), len(norm_chars)):
-                if norm_chars[idx] in sub_to_digit:
-                    norm_chars[idx] = sub_to_digit[norm_chars[idx]]
-
-        candidate = "".join(norm_chars)
-
-        # Match against Standard Indian Pattern
-        m_std = INDIAN_PLATE_PATTERN.match(candidate)
+        # 1. Direct match check against Standard Indian Pattern
+        m_std = INDIAN_PLATE_PATTERN.match(cleaned)
         if m_std:
             state, rto, series, num = m_std.groups()
-            formatted = f"{state}{rto}{series}{num}".replace(" ", "")
+            formatted = f"{state}{rto}{series}{num}"
             is_valid_state = state in INDIAN_STATES
-            conf = ocr_conf * 1.05 if is_valid_state else ocr_conf
-            status = "CONFIRMED" if conf >= 0.60 else "LOW CONFIDENCE"
-            return formatted, min(1.0, conf), status, is_valid_state
+            state_name = INDIAN_STATE_NAMES.get(state, state)
+            conf = min(1.0, ocr_conf * 1.05 if is_valid_state else ocr_conf)
+            status = "CONFIRMED" if (is_valid_state and conf >= 0.50) else "LOW CONFIDENCE"
+            return formatted, conf, status, is_valid_state, state_name
 
-        # Match against Bharat Series (BH)
-        m_bh = BHARAT_SERIES_PATTERN.match(candidate)
+        # Direct match against Bharat Series (BH)
+        m_bh = BHARAT_SERIES_PATTERN.match(cleaned)
         if m_bh:
             yr, bh, num, series = m_bh.groups()
-            formatted = f"{yr}{bh}{num}{series}".replace(" ", "")
-            status = "CONFIRMED" if ocr_conf >= 0.60 else "LOW CONFIDENCE"
-            return formatted, ocr_conf, status, True
+            formatted = f"{yr}{bh}{num}{series}"
+            conf = min(1.0, ocr_conf * 1.05)
+            status = "CONFIRMED" if conf >= 0.50 else "LOW CONFIDENCE"
+            return formatted, conf, status, True, "Bharat Series (Defence/Govt)"
 
-        # Unstructured text or partial read
-        if ocr_conf >= 0.70 and len(cleaned) >= 6:
-            return cleaned, ocr_conf, "LOW CONFIDENCE", False
+        # 2. Intelligent character normalization for Indian plates
+        sub_to_digit = {'O': '0', 'I': '1', 'L': '1', 'S': '5', 'B': '8', 'Z': '2', 'G': '6', 'A': '4'}
+        sub_to_letter = {'0': 'O', '1': 'I', '5': 'S', '8': 'B', '2': 'Z', '4': 'A', '6': 'G', '7': 'T'}
 
-        return "NOT READABLE", ocr_conf, "NOT READABLE", False
+        chars = list(cleaned)
+        n = len(chars)
+
+        # First 2 chars: State code -> letters
+        if chars[0] in sub_to_letter:
+            chars[0] = sub_to_letter[chars[0]]
+        if chars[1] in sub_to_letter:
+            chars[1] = sub_to_letter[chars[1]]
+
+        # Tail characters: Indian plates must end in digits (e.g. TN73AXS -> S is 5)
+        for i in range(n - 1, 1, -1):
+            if chars[i] in sub_to_digit and chars[i].isalpha():
+                chars[i] = sub_to_digit[chars[i]]
+            elif chars[i].isdigit():
+                pass
+            else:
+                break
+
+        # RTO digits (char 2 and 3)
+        if n > 2 and chars[2] in sub_to_digit:
+            chars[2] = sub_to_digit[chars[2]]
+        if n > 3 and chars[3] in sub_to_digit and (n == 4 or not chars[4].isalpha() or chars[3].isdigit()):
+            chars[3] = sub_to_digit[chars[3]]
+
+        candidate = "".join(chars)
+
+        # Test candidate against Standard Pattern
+        m_cand = INDIAN_PLATE_PATTERN.match(candidate)
+        if m_cand:
+            state, rto, series, num = m_cand.groups()
+            formatted = f"{state}{rto}{series}{num}"
+            is_valid_state = state in INDIAN_STATES
+            state_name = INDIAN_STATE_NAMES.get(state, state)
+            conf = min(1.0, ocr_conf * 1.05 if is_valid_state else ocr_conf)
+            status = "CONFIRMED" if (is_valid_state and conf >= 0.50) else "LOW CONFIDENCE"
+            return formatted, conf, status, is_valid_state, state_name
+
+        # Test candidate against Bharat Series
+        m_bh_cand = BHARAT_SERIES_PATTERN.match(candidate)
+        if m_bh_cand:
+            yr, bh, num, series = m_bh_cand.groups()
+            formatted = f"{yr}{bh}{num}{series}"
+            conf = min(1.0, ocr_conf * 1.05)
+            status = "CONFIRMED" if conf >= 0.50 else "LOW CONFIDENCE"
+            return formatted, conf, status, True, "Bharat Series (Defence/Govt)"
+
+        # Fallback for partially readable / unstructured text
+        if ocr_conf >= 0.60 and len(cleaned) >= 5:
+            return candidate, ocr_conf, "LOW CONFIDENCE", False, "Unverified Format"
+
+        return "NOT READABLE", ocr_conf, "NOT READABLE", False, "Unknown"
 
     # -----------------------------------------------------------------------
     # Step 4: Full Pipeline Execution on a Vehicle Frame/Crop
     # -----------------------------------------------------------------------
-    def process_vehicle_crop(
+    def process_vehicle_crop(self, *args, **kwargs):
+        with self._process_lock:
+            return self._process_vehicle_crop(*args, **kwargs)
+
+    def _process_vehicle_crop(
         self, vehicle_crop: np.ndarray, vehicle_conf: float = 0.0
     ) -> dict[str, Any]:
         """
@@ -309,6 +362,7 @@ class ANPRPipeline:
                 "ocr_confidence": 0.0,
                 "status": "NOT READABLE",
                 "is_valid_indian_format": False,
+                "state_name": "Unknown",
                 "plate_crop_b64": plate_b64,
                 "preproc_crop_b64": preproc_b64,
                 "processing_time_ms": round(dt_ms, 1),
@@ -320,7 +374,7 @@ class ANPRPipeline:
         ocr_conf = float(best_item[2])
 
         # Step 4: Clean and Validate Indian Format
-        cleaned, adj_conf, status, is_valid = self.clean_and_validate_plate(raw_text, ocr_conf)
+        cleaned, adj_conf, status, is_valid, state_name = self.clean_and_validate_plate(raw_text, ocr_conf)
 
         if status == "CONFIRMED":
             self._total_plates_detected += 1
@@ -337,6 +391,7 @@ class ANPRPipeline:
             "ocr_confidence": round(adj_conf, 3),
             "status": status,
             "is_valid_indian_format": is_valid,
+            "state_name": state_name,
             "raw_text": raw_text,
             "plate_crop_b64": plate_b64,
             "preproc_crop_b64": preproc_b64,

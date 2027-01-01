@@ -1,9 +1,13 @@
 """Vehicles, ANPR records, suspect vehicle management, and ANPR Test Mode."""
 import base64
+import logging
+import asyncio
+logger = logging.getLogger(__name__)
 import os
 import tempfile
 import time
 import uuid
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -30,6 +34,7 @@ router = APIRouter(prefix="/vehicles", tags=["vehicles"])
 async def test_anpr(
     source: str = Form(default="camera"),  # camera | upload
     file: UploadFile | None = File(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     ANPR Test Mode:
@@ -55,7 +60,9 @@ async def test_anpr(
                 detail="Camera 1 live frame is unavailable. Ensure webcam is connected.",
             )
     elif file is not None:
-        content = await file.read()
+        content = await file.read(25 * 1024 * 1024 + 1)
+        if len(content) > 25 * 1024 * 1024:
+            raise HTTPException(413, "Upload exceeds 25 MB")
         filename = (file.filename or "").lower()
 
         if any(filename.endswith(ext) for ext in [".mp4", ".avi", ".mov", ".mkv"]):
@@ -84,10 +91,40 @@ async def test_anpr(
             status_code=400, detail="Invalid request: specify source='camera' or upload an image/video file."
         )
 
+    payload = await asyncio.to_thread(_run_anpr_test, frame, source, t0)
+
+    # OCR commonly omits spaces or hyphens.  Compare canonical plates so the
+    # test screen reports the same real watchlist decision as live ANPR.
+    canonical_plate = _canonical_plate(payload["ocr"]["text"])
+    watchlist = {"matched": False, "canonical_plate": canonical_plate or None}
+    if canonical_plate and payload["ocr"]["is_valid_indian_format"]:
+        suspects = await db.scalars(
+            select(SuspectVehicle).where(SuspectVehicle.status == "ACTIVE")
+        )
+        for suspect in suspects:
+            if _canonical_plate(suspect.plate_number) == canonical_plate:
+                watchlist = {
+                    "matched": True,
+                    "canonical_plate": canonical_plate,
+                    "suspect_id": suspect.id,
+                    "plate_number": suspect.plate_number,
+                    "severity": suspect.severity,
+                    "description": suspect.description,
+                }
+                break
+    payload["watchlist"] = watchlist
+    return payload
+
+
+def _canonical_plate(value: str | None) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+
+def _run_anpr_test(frame, source, t0):
     fh, fw = frame.shape[:2]
 
     # Step 1: Detect Vehicles using trained model (VisDrone / DAWN)
-    model = vision_worker._visdrone_model or vision_worker._dawn_model
+    model = vision_worker._pretrained_model or vision_worker._visdrone_model or vision_worker._dawn_model
     vehicle_detected = False
     vehicle_bbox: list[int] | None = None
     vehicle_conf: float = 0.0
@@ -117,8 +154,8 @@ async def test_anpr(
     if not vehicle_detected or vehicle_bbox is None:
         # Check if the uploaded image itself is a vehicle crop
         vehicle_crop = frame
-        vehicle_detected = True
-        vehicle_conf = 0.90
+        vehicle_detected = False
+        vehicle_conf = 0.0
         vehicle_bbox = [0, 0, fw, fh]
     else:
         vx1, vy1, vx2, vy2 = vehicle_bbox
@@ -194,6 +231,7 @@ async def test_anpr(
             "confidence": anpr_result.get("ocr_confidence", 0.0),
             "status": anpr_result.get("status", "NOT READABLE"),
             "is_valid_indian_format": anpr_result.get("is_valid_indian_format", False),
+            "state_name": anpr_result.get("state_name", "Unknown"),
             "raw_ocr": anpr_result.get("raw_text", ""),
         },
         "annotated_frame_base64": frame_b64,

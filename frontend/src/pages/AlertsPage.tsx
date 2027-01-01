@@ -33,19 +33,33 @@ export const AlertsPage: React.FC = () => {
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [search, setSearch] = useState<string>('');
+  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const runAlertAction = async (id: string, action: (alertId: string) => Promise<void>) => {
+    setPendingActionId(id);
+    setActionError(null);
+    try {
+      await action(id);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The alert update failed.');
+    } finally {
+      setPendingActionId(null);
+    }
+  };
 
   const filteredAlerts = alerts.filter(a => {
     if (severityFilter !== 'ALL' && a.severity !== severityFilter) return false;
     if (statusFilter === 'ACTIVE' && a.status === 'RESOLVED') return false;
     if (statusFilter === 'RESOLVED' && a.status !== 'RESOLVED') return false;
     if (search.trim()) {
-      const q = search.toLowerCase();
+      const q = search.toLowerCase().trim();
       return (
-        a.id.toLowerCase().includes(q) ||
-        a.alertType.toLowerCase().includes(q) ||
-        a.camera.toLowerCase().includes(q) ||
-        a.location.toLowerCase().includes(q) ||
-        (a.trackingId && a.trackingId.toLowerCase().includes(q))
+        (a.id || '').toLowerCase().includes(q) ||
+        (a.alertType || '').toLowerCase().includes(q) ||
+        (a.camera || '').toLowerCase().includes(q) ||
+        (a.location || '').toLowerCase().includes(q) ||
+        (a.trackingId ? a.trackingId.toLowerCase().includes(q) : false)
       );
     }
     return true;
@@ -79,6 +93,7 @@ export const AlertsPage: React.FC = () => {
 
   return (
     <div className="space-y-4 font-sans select-none">
+      {actionError && <div role="alert" className="rounded border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-300">{actionError}</div>}
       {/* Top Banner Triage Controls */}
       <div className="glass-card rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 font-mono text-xs">
         <div className="flex flex-wrap items-center gap-2">
@@ -235,11 +250,12 @@ export const AlertsPage: React.FC = () => {
                       {/* Acknowledge */}
                       {alert.status === 'ACTIVE' && (
                         <button
-                          onClick={() => acknowledgeAlert(alert.id)}
+                          onClick={() => void runAlertAction(alert.id, acknowledgeAlert)}
+                          disabled={pendingActionId === alert.id}
                           className="px-2 py-1 bg-amber-950 hover:bg-amber-900 border border-amber-600 text-amber-300 rounded text-[10px] font-bold transition-colors"
                           title="Acknowledge Alert"
                         >
-                          Acknowledge
+                          {pendingActionId === alert.id ? 'Updating…' : 'Acknowledge'}
                         </button>
                       )}
 
@@ -267,7 +283,8 @@ export const AlertsPage: React.FC = () => {
                       {/* Mark Resolved */}
                       {alert.status !== 'RESOLVED' && (
                         <button
-                          onClick={() => resolveAlert(alert.id)}
+                          onClick={() => void runAlertAction(alert.id, resolveAlert)}
+                          disabled={pendingActionId === alert.id}
                           className="p-1.5 bg-[rgba(255,255,255,0.07)] hover:bg-emerald-950 text-slate-400 hover:text-emerald-400 border border-[rgba(255,255,255,0.07)] rounded transition-colors"
                           title="Mark Incident Resolved"
                         >

@@ -51,11 +51,22 @@ export const CameraManagementPage: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
+  const [isTestingStream, setIsTestingStream] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    success: boolean;
+    message?: string;
+    error?: string;
+    resolution?: string;
+  } | null>(null);
 
   const camList: Camera[] = cameras ?? [];
   const filtered = camList.filter(c => {
-    const q = search.toLowerCase();
-    const matchSearch = !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || c.sector.toLowerCase().includes(q) || c.location.toLowerCase().includes(q);
+    const q = (search || '').toLowerCase().trim();
+    const matchSearch = !q || 
+      (c.name || '').toLowerCase().includes(q) || 
+      (c.id || '').toLowerCase().includes(q) || 
+      (c.sector || '').toLowerCase().includes(q) || 
+      (c.location || '').toLowerCase().includes(q);
     const matchStatus = statusFilter === 'all' || c.status === statusFilter;
     return matchSearch && matchStatus;
   });
@@ -66,11 +77,52 @@ export const CameraManagementPage: React.FC = () => {
   const handleReconnect = async (camId: string) => {
     try {
       await camerasApi.reconnect(camId);
-    } catch {}
+    } catch (err) { setSaveError(err instanceof Error ? err.message : 'Reconnect failed'); }
     try {
       const updated = await camerasApi.list();
       if (setCameras) setCameras(updated);
     } catch {}
+  };
+
+  const handleTestStream = async () => {
+    if (!form.stream_url.trim()) {
+      setTestResult({ success: false, error: 'Please enter a stream URL first.' });
+      return;
+    }
+    let url = form.stream_url.trim();
+    if (!url.includes('://') && form.stream_type === 'rtsp') {
+      url = `rtsp://${url}`;
+      setForm(f => ({ ...f, stream_url: url }));
+    }
+    setIsTestingStream(true);
+    setTestResult(null);
+    try {
+      const res = await camerasApi.testStream({
+        url,
+        username: form.stream_username,
+        password: form.stream_password,
+        stream_type: form.stream_type,
+      });
+      if (res.success) {
+        setTestResult({
+          success: true,
+          message: res.message || `Connected successfully! ${res.resolution || ''}`,
+          resolution: res.resolution,
+        });
+      } else {
+        setTestResult({
+          success: false,
+          error: res.error || 'Connection failed. Ensure camera is on and IP is reachable.',
+        });
+      }
+    } catch (err: any) {
+      setTestResult({
+        success: false,
+        error: String(err?.message || 'Failed to reach server test probe.'),
+      });
+    } finally {
+      setIsTestingStream(false);
+    }
   };
 
   const openAddModal = () => {
@@ -89,6 +141,7 @@ export const CameraManagementPage: React.FC = () => {
       id: autoId,
     });
     setSaveError('');
+    setTestResult(null);
     setIsSaving(false);
     setIsAddOpen(true);
   };
@@ -102,20 +155,29 @@ export const CameraManagementPage: React.FC = () => {
     }
     setIsSaving(true);
     try {
+      let finalStreamUrl = form.stream_url.trim();
+      if (finalStreamUrl && !finalStreamUrl.includes('://') && form.stream_type === 'rtsp') {
+        finalStreamUrl = `rtsp://${finalStreamUrl}`;
+      }
+
       const targetId = form.id.trim() || `CAM-${Date.now().toString().slice(-4)}`;
       const payload = {
         ...form,
         id: targetId,
+        stream_url: finalStreamUrl,
+        rtsp_url: finalStreamUrl,
         status: 'OFFLINE' as CameraStatus,
-        latitude: 34.0, longitude: 74.88, rtsp_url: form.stream_url,
-        signal_quality: 0, video_quality: 'N/A', last_seen: 'Never',
+        latitude: 34.0, longitude: 74.88,
+        signal_quality: 90, video_quality: '1080p HD', last_seen: 'Just now',
         threat_level: 'LOW', detected_people: 0, detected_vehicles: 0,
         thermal_enabled: false, night_vision: false,
       };
-      await camerasApi.createCamera(payload);
+      const created = await camerasApi.createCamera(payload);
+      setCameras([...camList, created]);
       setIsAddOpen(false);
       setIsSaving(false);
       setSaveError('');
+      setTestResult(null);
       setForm(DEFAULT_FORM);
       // Refresh camera list
       const updated = await camerasApi.list();
@@ -134,7 +196,7 @@ export const CameraManagementPage: React.FC = () => {
       const updated = await camerasApi.list();
       if (setCameras) setCameras(updated);
     } catch (err) {
-      console.error('Delete failed:', err);
+      setSaveError(err instanceof Error ? err.message : 'Delete failed');
     }
     setDeleteConfirm(null);
   };
@@ -155,7 +217,7 @@ export const CameraManagementPage: React.FC = () => {
       if (setCameras) setCameras(updated);
       setIsConfigOpen(false);
     } catch (err) {
-      console.error('Config save failed:', err);
+      setSaveError(err instanceof Error ? err.message : 'Config save failed');
     } finally {
       setIsSaving(false);
     }
@@ -164,6 +226,7 @@ export const CameraManagementPage: React.FC = () => {
   return (
     <div className="space-y-5 animate-fadeIn">
 
+      {saveError && <div role="alert" className="text-rose-400 text-sm">{saveError}</div>}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -261,12 +324,12 @@ export const CameraManagementPage: React.FC = () => {
                 </tr>
               ) : (
                 filtered.map(cam => {
-                  const isOnline = cam.id === 'CAM-001' || cam.status === 'ONLINE';
+                  const isOnline = cam.status === 'ONLINE';
                   return (
                   <tr key={cam.id} className="hover:bg-slate-800/25 transition-colors">
                     <td className="py-3 px-4">
                       <div className="flex items-center gap-2.5">
-                        {cam.id === 'CAM-001' || cam.streamUrl || cam.rtspUrl ? (
+                        {cam.id === 'CAM-001' || (isOnline && (cam.streamUrl || cam.rtspUrl)) ? (
                           <div className="relative w-12 h-8 rounded border border-emerald-500/40 bg-black overflow-hidden shrink-0 shadow">
                             <img src={cam.id === 'CAM-001' ? "/api/camera/video_feed" : `/api/cameras/${cam.id}/stream`} alt="Live" className="w-full h-full object-cover" />
                             <span className="absolute top-0.5 left-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
@@ -288,7 +351,7 @@ export const CameraManagementPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-3 px-4">
-                      <div className="text-slate-300">{cam.sector.split(' - ')[1] ?? cam.sector}</div>
+                      <div className="text-slate-300">{(cam.sector || '').split(' - ')[1] ?? cam.sector ?? 'Sector 1'}</div>
                       <div className="text-slate-500 text-[11px]">{cam.location}</div>
                     </td>
                     {/* CAMERA STATUS */}
@@ -429,10 +492,50 @@ export const CameraManagementPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-slate-400 font-medium mb-1.5">Stream URL / Source</label>
-                <input type="text" placeholder="rtsp://192.168.1.x:554/stream1"
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-slate-400 font-medium">Stream URL / Source</label>
+                  <button
+                    type="button"
+                    onClick={handleTestStream}
+                    disabled={isTestingStream || !form.stream_url.trim()}
+                    className="flex items-center gap-1 text-[11px] px-2.5 py-1 rounded font-mono font-medium text-cyan-300 bg-cyan-950 hover:bg-cyan-900 border border-cyan-500/40 disabled:opacity-40 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isTestingStream ? 'animate-spin' : ''}`} />
+                    <span>{isTestingStream ? 'Testing...' : 'Test Connection'}</span>
+                  </button>
+                </div>
+                <input type="text" placeholder="e.g. rtsp://10.10.x.x:8554/live or http://10.10.x.x:8080/video"
                   value={form.stream_url} onChange={e => setForm(f => ({ ...f, stream_url: e.target.value }))}
                   className="w-full px-3 py-2 rounded-lg bg-slate-800/80 border border-slate-700 font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500" />
+
+                {/* Mobile Phone Tip Callout */}
+                <div className="mt-2 p-2.5 rounded-lg bg-cyan-950/30 border border-cyan-500/20 text-[11px] text-cyan-200/90 leading-relaxed">
+                  <div className="font-semibold text-cyan-400 mb-0.5 flex items-center gap-1.5">
+                    <Radio className="w-3.5 h-3.5" /> Mobile Phone Stream Tip:
+                  </div>
+                  Connect phone &amp; PC to the <strong>same Wi-Fi network</strong>. In your camera app, copy the <strong>Wi-Fi local IP</strong> (e.g. <code className="text-cyan-300">rtsp://10.10.x.x:8554/live</code>), <em>not</em> cellular 100.x.
+                </div>
+
+                {/* Stream Test Result Banner */}
+                {testResult && (
+                  <div className={`mt-2 p-2.5 rounded-lg border text-[11px] ${
+                    testResult.success
+                      ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                  }`}>
+                    {testResult.success ? (
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span>{testResult.message}</span>
+                      </div>
+                    ) : (
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                        <span>{testResult.error}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-4">

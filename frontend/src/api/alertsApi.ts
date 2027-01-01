@@ -46,8 +46,10 @@ function toAlertFrontend(r: AlertApiResponse): Alert {
 }
 
 export const alertsApi = {
-  list: async (params?: { status?: string; severity?: string; sector?: string }): Promise<Alert[]> => {
+  list: async (params?: { status?: string; severity?: string; sector?: string; skip?: number; limit?: number }): Promise<Alert[]> => {
     const qs = new URLSearchParams();
+    qs.set('limit', String(params?.limit ?? 50));
+    if (params?.skip) qs.set('skip', String(params.skip));
     if (params?.status) qs.set('status', params.status);
     if (params?.severity) qs.set('severity', params.severity);
     if (params?.sector) qs.set('sector', params.sector);

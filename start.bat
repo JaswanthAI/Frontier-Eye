@@ -28,5 +28,8 @@ if exist "%FRONTEND%\package.json" (
 :: 2. Launch Backend
 echo [2/2] Starting Backend FastAPI Server on http://127.0.0.1:8000 ...
 cd /d "%WORKSPACE%"
+:backend_loop
 "%PYTHON_EXE%" -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-pause
+echo Backend exited; restarting in 3 seconds. Press Ctrl+C to stop.
+timeout /t 3 /nobreak >nul
+goto backend_loop

@@ -1,77 +1,53 @@
-﻿"""Analytics API — real-time aggregated data from the database."""
+"""Analytics API — real-time aggregated data from the database."""
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
-from sqlalchemy import select, func
+from sqlalchemy import select, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_db
 from ..models import Alert, Camera, DetectionEvent, InfrastructureIssue, ThreatEvent, VehicleRecord
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
+_summary_cache: tuple[float, dict] | None = None
 
 
 @router.get("/summary")
 async def get_analytics_summary(db: AsyncSession = Depends(get_db)):
     """Returns all analytics chart data from real database records."""
+    global _summary_cache
+    import time
+    if _summary_cache is not None and time.monotonic() - _summary_cache[0] < 5.0:
+        return _summary_cache[1]
     now = datetime.now(timezone.utc)
 
     # 1. Weekly detection trends (last 7 days)
     day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     weekly_trends = []
 
-    for offset in range(6, -1, -1):
-        day_start = (now - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
-        day_end = day_start + timedelta(days=1)
-
-        people_count = await db.scalar(
-            select(func.count()).select_from(DetectionEvent)
-            .where(DetectionEvent.captured_at >= day_start)
-            .where(DetectionEvent.captured_at < day_end)
-            .where(DetectionEvent.label.ilike("%person%"))
-        ) or 0
-
-        vehicle_count = await db.scalar(
-            select(func.count()).select_from(DetectionEvent)
-            .where(DetectionEvent.captured_at >= day_start)
-            .where(DetectionEvent.captured_at < day_end)
-            .where(
-                DetectionEvent.label.ilike("%car%") |
-                DetectionEvent.label.ilike("%truck%") |
-                DetectionEvent.label.ilike("%vehicle%") |
-                DetectionEvent.label.ilike("%bus%") |
-                DetectionEvent.label.ilike("%motorcycle%")
-            )
-        ) or 0
-
-        threats_count = await db.scalar(
-            select(func.count()).select_from(Alert)
-            .where(Alert.created_at >= day_start)
-            .where(Alert.created_at < day_end)
-            .where(Alert.severity.in_(["CRITICAL", "HIGH"]))
-        ) or 0
-
-        crossings_count = await db.scalar(
-            select(func.count()).select_from(Alert)
-            .where(Alert.created_at >= day_start)
-            .where(Alert.created_at < day_end)
-            .where(Alert.alert_type.ilike("%crossing%"))
-        ) or 0
-
-        # Cross-region events
-        threat_events_count = await db.scalar(
-            select(func.count()).select_from(ThreatEvent)
-            .where(ThreatEvent.timestamp >= day_start)
-            .where(ThreatEvent.timestamp < day_end)
-        ) or 0
-
-        weekly_trends.append({
-            "day": day_names[day_start.weekday()],
-            "date": day_start.strftime("%Y-%m-%d"),
-            "people": people_count,
-            "vehicles": vehicle_count,
-            "threats": threats_count,
-            "crossings": crossings_count,
-            "threat_events": threat_events_count,
-        })
+    first_day = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    detection_day = func.date(DetectionEvent.captured_at)
+    detection_rows = await db.execute(select(
+        detection_day,
+        func.sum(case((DetectionEvent.label.ilike("%person%"), 1), else_=0)),
+        func.sum(case((DetectionEvent.label.in_(["car", "truck", "vehicle", "bus", "motorcycle", "bicycle", "van"]), 1), else_=0)),
+    ).where(DetectionEvent.captured_at >= first_day).group_by(detection_day))
+    detection_days = {str(day): (people, vehicles) for day, people, vehicles in detection_rows}
+    alert_day = func.date(Alert.created_at)
+    alert_rows = await db.execute(select(
+        alert_day, func.sum(case((Alert.severity.in_(["CRITICAL", "HIGH"]), 1), else_=0)),
+        func.sum(case((Alert.alert_type.ilike("%crossing%"), 1), else_=0)),
+    ).where(Alert.created_at >= first_day).group_by(alert_day))
+    alert_days = {str(day): (threats, crossings) for day, threats, crossings in alert_rows}
+    threat_day = func.date(ThreatEvent.timestamp)
+    threat_rows = await db.execute(select(threat_day, func.count()).where(ThreatEvent.timestamp >= first_day).group_by(threat_day))
+    threat_days = {str(day): count for day, count in threat_rows}
+    for offset in range(7):
+        day = first_day + timedelta(days=offset)
+        key = day.strftime("%Y-%m-%d")
+        people, vehicles = detection_days.get(key, (0, 0))
+        threats, crossings = alert_days.get(key, (0, 0))
+        weekly_trends.append({"day": day_names[day.weekday()], "date": key, "people": people,
+                              "vehicles": vehicles, "threats": threats, "crossings": crossings,
+                              "threat_events": threat_days.get(key, 0)})
 
     # 2. Threats by category
     alert_type_rows = await db.execute(
@@ -138,10 +114,9 @@ async def get_analytics_summary(db: AsyncSession = Depends(get_db)):
         severity_pie = [{"name": "No alerts", "value": 0, "color": "#334155"}]
 
     # 5. Infrastructure / uptime KPIs — all from DB, no hardcoded values
-    total_cameras = await db.scalar(select(func.count()).select_from(Camera)) or 0
-    online_cameras = await db.scalar(
-        select(func.count()).select_from(Camera).where(Camera.status == "ONLINE")
-    ) or 0
+    from .cameras import get_camera_count
+    camera_counts = await get_camera_count(db)
+    total_cameras, online_cameras = camera_counts["total"], camera_counts["online"]
     active_issues = await db.scalar(
         select(func.count()).select_from(InfrastructureIssue)
         .where(InfrastructureIssue.status.in_(["Active", "Investigating"]))
@@ -163,7 +138,7 @@ async def get_analytics_summary(db: AsyncSession = Depends(get_db)):
 
     uptime_pct = round((online_cameras / total_cameras * 100), 1) if total_cameras > 0 else 0.0
 
-    return {
+    payload = {
         "generated_at": now.isoformat(),
         "weekly_trends": weekly_trends,
         "threats_by_category": threats_by_category,
@@ -183,3 +158,5 @@ async def get_analytics_summary(db: AsyncSession = Depends(get_db)):
             "active_threat_events": new_threat_events,
         },
     }
+    _summary_cache = (time.monotonic(), payload)
+    return payload

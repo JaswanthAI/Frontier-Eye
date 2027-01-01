@@ -14,6 +14,7 @@ Also seeds:
 import asyncio
 import json
 import logging
+import os
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -42,14 +43,14 @@ def _build_cameras() -> list[Camera]:
     cameras = [
         Camera(
             id="CAM-001",
-            name="Local Webcam  -  Surveillance Unit 001",
-            location="Operations Room  -  Local Laptop Camera",
+            name="Camera 01 - Laptop Webcam",
+            location="Command Center - Laptop",
             sector="Sector 1 - North Outpost",
             status="ONLINE",
             signal_quality=98,
             video_quality="720p HD",
             fps=30,
-            resolution="640x480",
+            resolution="1280x720",
             last_seen="Just now",
             ai_processing=True,
             is_pinned=True,
@@ -64,7 +65,88 @@ def _build_cameras() -> list[Camera]:
             stream_type="webcam",
             border_boundary_pct=50.0,
             has_virtual_border=True,
-            virtual_border_y=55.0,
+            virtual_border_y=50.0,
+        ),
+        Camera(
+            id="CAM-004",
+            name="RTSP Camera - WiFi IP Camera",
+            location="Perimeter Gate - WiFi IP Cam",
+            sector="Sector 2 - River Boundary",
+            status="ONLINE",
+            signal_quality=95,
+            video_quality="720p HD",
+            fps=30,
+            resolution="1280x720",
+            last_seen="Just now",
+            ai_processing=True,
+            is_pinned=True,
+            threat_level="LOW",
+            detected_people=0,
+            detected_vehicles=0,
+            thermal_enabled=False,
+            night_vision=False,
+            latitude=34.148,
+            longitude=74.985,
+            rtsp_url=os.getenv("SEED_CAM004_URL", ""),
+            stream_url=os.getenv("SEED_CAM004_URL", ""),
+            stream_type="rtsp",
+            border_boundary_pct=50.0,
+            has_virtual_border=True,
+            virtual_border_y=50.0,
+        ),
+        Camera(
+            id="CAM-013",
+            name="Camera 13 - USB DroidCam",
+            location="Checkpost Gate - Phone Cam",
+            sector="Sector 3 - Valley Pass",
+            status="ONLINE",
+            signal_quality=95,
+            video_quality="720p HD",
+            fps=30,
+            resolution="1280x720",
+            last_seen="Just now",
+            ai_processing=True,
+            is_pinned=True,
+            threat_level="LOW",
+            detected_people=0,
+            detected_vehicles=0,
+            thermal_enabled=False,
+            night_vision=False,
+            latitude=34.125,
+            longitude=74.832,
+            rtsp_url=os.getenv("SEED_CAM013_URL", ""),
+            stream_url=os.getenv("SEED_CAM013_URL", ""),
+            stream_type="url",
+            border_boundary_pct=50.0,
+            has_virtual_border=True,
+            virtual_border_y=50.0,
+        ),
+        Camera(
+            id="CAM-015",
+            name="Camera 15 - WiFi RTSP Camera",
+            location="Eastern Sector Gate - WiFi RTSP",
+            sector="Sector 4 - High Altitude Ridge",
+            status="ONLINE",
+            signal_quality=95,
+            video_quality="720p HD",
+            fps=30,
+            resolution="1280x720",
+            last_seen="Just now",
+            ai_processing=True,
+            is_pinned=True,
+            threat_level="LOW",
+            detected_people=0,
+            detected_vehicles=0,
+            thermal_enabled=False,
+            night_vision=False,
+            latitude=34.092,
+            longitude=75.041,
+            rtsp_url=os.getenv("SEED_CAM015_URL", ""),
+            stream_url=os.getenv("SEED_CAM015_URL", ""),
+            stream_type="rtsp",
+            border_boundary_pct=50.0,
+            has_virtual_border=True,
+            virtual_border_y=50.0,
         ),
     ]
     sectors = [
@@ -85,8 +167,8 @@ def _build_cameras() -> list[Camera]:
         (33.845, 75.265), (34.200, 74.870), (34.180, 74.900),
         (34.160, 74.930),
     ]
-    for i in range(2, 12):
-        idx = i - 2
+    for i in (2, 3, 5, 6, 7, 8, 9, 10):
+        idx = (i - 2) % len(sectors)
         cameras.append(Camera(
             id=f"CAM-{i:03d}",
             name=f"Surveillance Unit {i:03d}",
@@ -461,6 +543,125 @@ def _build_suspect_vehicles():
         ),
     ]
 
+
+def _build_vehicle_records() -> list[VehicleRecord]:
+    now = datetime.now(timezone.utc)
+    records = [
+        VehicleRecord(
+            id="VEH-001",
+            camera_id="CAM-001",
+            camera_name="Camera 01 - Laptop Webcam",
+            location="Command Center - Laptop",
+            sector="Sector 1 - North Outpost",
+            tracking_id=101,
+            plate_number="DL01AB1234",
+            plate_confidence=0.94,
+            plate_low_confidence=False,
+            vehicle_type="SUV",
+            vehicle_color="Black",
+            is_suspect=True,
+            suspect_vehicle_id="SUS-001",
+            status="SUSPECT",
+            bbox="[120, 240, 480, 520]",
+            detected_at=now - timedelta(minutes=14),
+            created_at=now - timedelta(minutes=14),
+        ),
+        VehicleRecord(
+            id="VEH-002",
+            camera_id="CAM-002",
+            camera_name="Camera 02 - River Crossing North",
+            location="River Boundary Point 7",
+            sector="Sector 2 - River Boundary",
+            tracking_id=102,
+            plate_number="MH12CD5678",
+            plate_confidence=0.91,
+            plate_low_confidence=False,
+            vehicle_type="Truck",
+            vehicle_color="White",
+            is_suspect=True,
+            suspect_vehicle_id="SUS-002",
+            status="SUSPECT",
+            bbox="[80, 190, 510, 580]",
+            detected_at=now - timedelta(minutes=48),
+            created_at=now - timedelta(minutes=48),
+        ),
+        VehicleRecord(
+            id="VEH-003",
+            camera_id="CAM-003",
+            camera_name="Camera 03 - Mountain Ridge East",
+            location="Valley Pass Point 4",
+            sector="Sector 3 - Mountain Ridge",
+            tracking_id=103,
+            plate_number="KA05MN4321",
+            plate_confidence=0.88,
+            plate_low_confidence=False,
+            vehicle_type="Car",
+            vehicle_color="Silver",
+            is_suspect=False,
+            status="CLEAR",
+            bbox="[150, 260, 420, 490]",
+            detected_at=now - timedelta(hours=2, minutes=15),
+            created_at=now - timedelta(hours=2, minutes=15),
+        ),
+        VehicleRecord(
+            id="VEH-004",
+            camera_id="CAM-005",
+            camera_name="Camera 05 - Eastern Gate Complex",
+            location="Eastern Gate Point 3",
+            sector="Sector 5 - Eastern Gate",
+            tracking_id=104,
+            plate_number="HR26DQ1100",
+            plate_confidence=0.96,
+            plate_low_confidence=False,
+            vehicle_type="Van",
+            vehicle_color="Blue",
+            is_suspect=False,
+            status="CLEAR",
+            bbox="[110, 210, 460, 500]",
+            detected_at=now - timedelta(hours=3, minutes=30),
+            created_at=now - timedelta(hours=3, minutes=30),
+        ),
+        VehicleRecord(
+            id="VEH-005",
+            camera_id="CAM-004",
+            camera_name="Camera 04 - Desert Perimeter West",
+            location="Buffer Zone Point 2",
+            sector="Sector 4 - Desert Perimeter",
+            tracking_id=105,
+            plate_number="KA09XY9999",
+            plate_confidence=0.89,
+            plate_low_confidence=False,
+            vehicle_type="Motorcycle",
+            vehicle_color="Red",
+            is_suspect=True,
+            suspect_vehicle_id="SUS-003",
+            status="SUSPECT",
+            bbox="[220, 310, 390, 530]",
+            detected_at=now - timedelta(hours=5, minutes=10),
+            created_at=now - timedelta(hours=5, minutes=10),
+        ),
+        VehicleRecord(
+            id="VEH-006",
+            camera_id="CAM-006",
+            camera_name="Camera 06 - High Altitude Post",
+            location="Buffer Zone Alpha Point 8",
+            sector="Sector 6 - Buffer Zone Alpha",
+            tracking_id=106,
+            plate_number="UP16BF8844",
+            plate_confidence=0.87,
+            plate_low_confidence=False,
+            vehicle_type="Bus",
+            vehicle_color="Yellow",
+            is_suspect=False,
+            status="CLEAR",
+            bbox="[95, 170, 540, 600]",
+            detected_at=now - timedelta(hours=7, minutes=25),
+            created_at=now - timedelta(hours=7, minutes=25),
+        ),
+    ]
+    return records
+
+
 async def seed(force: bool = False) -> None:
     logger.info("Initialising database schema ...")
     await init_db()
@@ -539,6 +740,15 @@ async def seed(force: bool = False) -> None:
             session.add_all(suspects)
             await session.commit()
             logger.info("  + %d suspect vehicles inserted.", len(suspects))
+
+        # --- Vehicle Detection Records ---
+        veh_count = await session.scalar(select(func.count()).select_from(VehicleRecord))
+        if veh_count == 0 or force:
+            logger.info("Seeding vehicle detection records ...")
+            vehicles = _build_vehicle_records()
+            session.add_all(vehicles)
+            await session.commit()
+            logger.info("  + %d vehicle records inserted.", len(vehicles))
 
 
     logger.info("[OK] Database seeding complete.")

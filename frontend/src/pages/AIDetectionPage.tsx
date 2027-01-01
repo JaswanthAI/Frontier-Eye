@@ -79,7 +79,9 @@ export const AIDetectionPage: React.FC = () => {
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const data = await api.get<DetectionEvent[]>('/detections?limit=1000');
+        // This is a live dashboard, not a historical export.  A bounded recent
+        // window keeps navigation responsive even after long camera uptime.
+        const data = await api.get<DetectionEvent[]>('/detections?limit=250');
         setEvents(data);
         setTotalCount(data.length);
 
@@ -153,7 +155,7 @@ export const AIDetectionPage: React.FC = () => {
                 Edge AI Perception & Classification Engine
               </span>
               <span className="px-2 py-0.5 rounded bg-cyan-950 border border-cyan-400 text-cyan-300 font-bold text-[10px]">
-                YOLOv8 + ByteTrack
+                YOLO11s + ByteTrack
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">

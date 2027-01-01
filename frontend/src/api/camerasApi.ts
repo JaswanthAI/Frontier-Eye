@@ -12,6 +12,8 @@ export interface CameraApiResponse {
   location: string;
   sector: string;
   status: string;
+  connection_state?: string;
+  connection_error?: string;
   signal_quality: number;
   video_quality: string;
   fps: number;
@@ -48,6 +50,8 @@ export function toCameraFrontend(r: CameraApiResponse): Camera {
     location: r.location,
     sector: r.sector as Camera['sector'],
     status: r.status as Camera['status'],
+    connectionState: r.connection_state,
+    connectionError: r.connection_error,
     signalQuality: r.signal_quality ?? 0,
     videoQuality: (r.video_quality || '1080p HD') as Camera['videoQuality'],
     fps: r.fps ?? 0,
@@ -117,4 +121,17 @@ export const camerasApi = {
 
   getHealth: (id: string) =>
     api.get<Record<string, unknown>>(`/cameras/${id}/health`),
+
+  testStream: (payload: { url: string; username?: string; password?: string; stream_type?: StreamType }) =>
+    api.post<{
+      success: boolean;
+      reachable: boolean;
+      effective_url?: string;
+      note?: string;
+      message?: string;
+      error?: string;
+      resolution?: string;
+      pc_ip?: string;
+    }>('/cameras/test-stream', payload),
 };
+

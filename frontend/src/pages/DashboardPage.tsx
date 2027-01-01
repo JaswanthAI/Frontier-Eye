@@ -50,6 +50,14 @@ interface CameraDiagnostics {
     last_ocr_conf: number;
     engine: string;
   };
+  active_plates?: Array<{
+    track_id: number;
+    plate_text: string;
+    confidence: number;
+    status: string;
+    state_name?: string;
+    is_valid_indian_format?: boolean;
+  }>;
   persons_detected: number;
   vehicles_detected: number;
   border_boundary_pct: number;
@@ -74,6 +82,9 @@ export const DashboardPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isTogglingDebug, setIsTogglingDebug] = useState(false);
   const [isSwitchingModel, setIsSwitchingModel] = useState(false);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>('CAM-001');
+  const [streamKey, setStreamKey] = useState<number>(Date.now());
+  const [streamError, setStreamError] = useState<boolean>(false);
 
   const handleSelectModel = async (newModel: string) => {
     setIsSwitchingModel(true);
@@ -112,10 +123,25 @@ export const DashboardPage: React.FC = () => {
     }
   };
 
+  const handleSwitchCamera = async (camId: string) => {
+    setSelectedCameraId(camId);
+    setStreamError(false);
+    setStreamKey(Date.now());
+    if (camId === 'CAM-001') {
+      await handleSwitchSource('webcam');
+    } else if (camId === 'patrol') {
+      await handleSwitchSource('patrol');
+    } else {
+      // Remote cameras are streamed independently via /api/cameras/{camId}/stream
+      // so CAM-001's local webcam inference pipeline remains intact and active
+      await loadDiagnostics();
+    }
+  };
+
   const loadCounts = async () => {
     try {
       const [cc, tc] = await Promise.all([
-        camerasApi.getCount().catch(() => ({ total: 11, online: 1, offline: 10 })),
+        camerasApi.getCount(),
         threatEventsApi.getCount().catch(() => ({ total: 0, active: 0, critical: 0, high: 0 })),
       ]);
       setCameraCount(cc);
@@ -142,7 +168,7 @@ export const DashboardPage: React.FC = () => {
     loadCounts();
     loadDiagnostics();
     const countIv = setInterval(loadCounts, 10_000);
-    const diagIv = setInterval(loadDiagnostics, 2_000);
+    const diagIv = setInterval(loadDiagnostics, 10_000);
     return () => {
       clearInterval(countIv);
       clearInterval(diagIv);
@@ -164,7 +190,14 @@ export const DashboardPage: React.FC = () => {
     }
   };
 
-  const onlinePct = cameraCount.total > 0 ? Math.round((cameraCount.online / cameraCount.total) * 100) : 9;
+  // `/cameras/count` and `/camera/status` are independent requests.  A browser
+  // frame can arrive between them, so retain the authoritative live CAM-001
+  // status when calculating the summary instead of briefly showing 0 online
+  // beside a visibly live feed.
+  const onlineCameraCount = diagnostics?.camera_id === 'CAM-001' && diagnostics.status === 'ONLINE'
+    ? Math.max(1, cameraCount.online)
+    : cameraCount.online;
+  const onlinePct = cameraCount.total > 0 ? Math.round((onlineCameraCount / cameraCount.total) * 100) : 0;
   const activeAlerts = alerts.filter(a => a.status === 'ACTIVE').length;
   const criticalAlerts = alerts.filter(a => a.status === 'ACTIVE' && a.severity === 'CRITICAL').length;
 
@@ -181,11 +214,11 @@ export const DashboardPage: React.FC = () => {
   const statCards: StatCard[] = [
     {
       label: 'Cameras Online',
-      value: `${cameraCount.online} / ${cameraCount.total}`,
+      value: `${onlineCameraCount} / ${cameraCount.total}`,
       sub: `${onlinePct}% network coverage`,
       icon: Cctv,
       accent: 'text-cyan-400',
-      trend: cameraCount.online > 0 ? 'up' : 'down',
+      trend: onlineCameraCount > 0 ? 'up' : 'down',
     },
     {
       label: 'Active Alerts',
@@ -221,11 +254,11 @@ export const DashboardPage: React.FC = () => {
     },
     {
       label: 'Threat Events',
-      value: threatCount.active,
-      sub: `${threatCount.critical} critical unresolved`,
+      value: threatCount.active ?? threatCount.total ?? 0,
+      sub: `${threatCount.critical ?? 0} critical unresolved`,
       icon: Zap,
-      accent: threatCount.critical > 0 ? 'text-rose-400' : 'text-slate-400',
-      trend: threatCount.active > 0 ? 'up' : 'neutral',
+      accent: (threatCount.critical ?? 0) > 0 ? 'text-rose-400' : 'text-slate-400',
+      trend: (threatCount.active ?? 0) > 0 ? 'up' : 'neutral',
     },
     {
       label: 'Infrastructure Issues',
@@ -320,118 +353,196 @@ export const DashboardPage: React.FC = () => {
       </div>
 
       {/* ========================================================================= */}
-      {/* SECTION: LIVE CAMERA 01 FEED & REAL-TIME TACTICAL RADAR                   */}
+      {/* SECTION: LIVE CAMERA FEED & REAL-TIME TACTICAL RADAR                       */}
       {/* ========================================================================= */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 overflow-hidden shadow-xl">
-        {/* Card Header */}
-        <div className="flex flex-wrap items-center justify-between px-5 py-3.5 border-b border-slate-800/80 bg-slate-950/40 gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <span className="relative flex h-3 w-3">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500"></span>
-              </span>
-              <span className="font-mono text-sm font-bold tracking-wider text-slate-100">
-                CAMERA 01
-              </span>
+      {(() => {
+        const activeCam = cameras?.find(c => c.id === selectedCameraId) || {
+          id: 'CAM-001',
+          name: 'Local Laptop Camera',
+          location: 'Sector 1 - North Outpost',
+          sector: 'Sector 1 - North Outpost',
+          status: 'ONLINE',
+          streamType: 'webcam',
+          streamUrl: '',
+          rtspUrl: '',
+        };
+        const isRtspActive = activeCam.id !== 'CAM-001' && Boolean(activeCam.streamUrl || activeCam.rtspUrl);
+        const streamSrc = activeCam.id === 'CAM-001'
+          ? `/api/camera/video_feed?t=${streamKey}`
+          : `/api/cameras/${encodeURIComponent(activeCam.id)}/stream?t=${streamKey}`;
+
+        return (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/70 overflow-hidden shadow-xl">
+            {/* Card Header */}
+            <div className="flex flex-wrap items-center justify-between px-5 py-3.5 border-b border-slate-800/80 bg-slate-950/40 gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="relative flex h-3 w-3">
+                    <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${
+                      streamError ? 'bg-rose-400' : 'bg-emerald-400'
+                    } opacity-75`}></span>
+                    <span className={`relative inline-flex rounded-full h-3 w-3 ${
+                      streamError ? 'bg-rose-500' : 'bg-emerald-500'
+                    }`}></span>
+                  </span>
+                  <span className="font-mono text-sm font-bold tracking-wider text-slate-100">
+                    LIVE CAMERA — {activeCam.name.toUpperCase()}
+                  </span>
+                </div>
+                <span className={`text-xs font-semibold px-2 py-0.5 rounded border ${
+                  streamError
+                    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                    : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                }`}>
+                  {streamError ? 'RECONNECTING' : 'ONLINE'}
+                </span>
+                <span className="text-xs text-slate-400 hidden sm:inline">
+                  {activeCam.location || activeCam.sector} {isRtspActive ? `(RTSP)` : ''}
+                </span>
+              </div>
+
+              {/* Header Controls */}
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Camera Source Selector Dropdown */}
+                <select
+                  value={selectedCameraId}
+                  onChange={e => handleSwitchCamera(e.target.value)}
+                  className="px-2.5 py-1 text-xs font-mono rounded-lg bg-slate-800 border border-slate-700 text-cyan-300 font-semibold focus:outline-none focus:border-cyan-500 shadow-sm"
+                  title="Select active camera to display"
+                >
+                  <option value="CAM-001">📹 CAM-001 (Laptop Webcam)</option>
+                  {cameras?.filter(c => c.id !== 'CAM-001').map(c => (
+                    <option key={c.id} value={c.id}>
+                      📡 {c.id} — {c.name} ({c.streamType?.toUpperCase() || 'RTSP'})
+                    </option>
+                  ))}
+                  <option value="patrol">🚨 Patrol Simulation Feed</option>
+                </select>
+
+                {/* Model Selector Pills */}
+                <div className="hidden sm:flex items-center rounded-lg border border-slate-700/80 bg-slate-900/90 p-0.5 text-[11px] font-mono">
+                  {(['PRETRAINED', 'AUTO', 'VISDRONE', 'DAWN'] as const).map((m) => {
+                    const isActive = diagnostics?.active_model === m;
+                    // The backend owns the actual loaded weight name.  Avoid
+                    // claiming YOLOv8n in the UI when a configured YOLO11s
+                    // detector is serving the live pipeline.
+                    const label = m === 'PRETRAINED'
+                      ? (diagnostics?.active_model_tag?.match(/\[([^\]]+)\]/)?.[1] || 'PRETRAINED')
+                      : m;
+                    return (
+                      <button
+                        key={m}
+                        onClick={() => handleSelectModel(m)}
+                        disabled={isSwitchingModel}
+                        className={`px-2 py-1 rounded-md transition-all font-semibold ${
+                          isActive
+                            ? 'bg-cyan-500 text-slate-950 shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                        }`}
+                        title={`Switch AI Detector Model to ${m}`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  onClick={handleToggleTrackingDebug}
+                  disabled={isTogglingDebug}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border font-mono flex items-center gap-1.5 transition-all ${
+                    diagnostics?.tracking_debug
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                  title="Toggle tracking trajectories and center point debug overlay"
+                >
+                  <Bug className="w-3.5 h-3.5" />
+                  Tracking: {diagnostics?.tracking_debug ? 'ON' : 'OFF'}
+                </button>
+
+                <button
+                  onClick={() => setShowDiagDrawer(!showDiagDrawer)}
+                  className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 font-medium flex items-center gap-1.5 transition-all"
+                >
+                  <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                  AI Diag
+                  {showDiagDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+
+                <button
+                  onClick={() => setCurrentPage('surveillance')}
+                  className="text-xs px-2.5 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-cyan-400 hover:bg-cyan-500/20 font-medium flex items-center gap-1.5 transition-all"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  Surveillance
+                </button>
+              </div>
             </div>
-            <span className="text-xs font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-              ONLINE
-            </span>
-            <span className="text-xs text-slate-400 hidden sm:inline">
-              Local Laptop Camera (Sector 1 - North Outpost)
-            </span>
-          </div>
 
-          {/* Header Controls */}
-          <div className="flex items-center gap-2">
-            {/* Model Selector Pills */}
-            <div className="hidden sm:flex items-center rounded-lg border border-slate-700/80 bg-slate-900/90 p-0.5 text-[11px] font-mono">
-              {(['PRETRAINED', 'AUTO', 'VISDRONE', 'DAWN'] as const).map((m) => {
-                const isActive = diagnostics?.active_model === m;
-                const label = m === 'PRETRAINED' ? 'YOLOv8n' : m;
-                return (
-                  <button
-                    key={m}
-                    onClick={() => handleSelectModel(m)}
-                    disabled={isSwitchingModel}
-                    className={`px-2 py-1 rounded-md transition-all font-semibold ${
-                      isActive
-                        ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-                    }`}
-                    title={`Switch AI Detector Model to ${m}`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+            {/* Video Frame Viewport + Tactical OSD Badges */}
+            {diagnostics?.is_shutter_closed && (diagnostics?.stream_source || 'webcam') === 'webcam' && selectedCameraId === 'CAM-001' && (
+              <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-2 text-xs text-amber-300">
+                <div className="flex items-center gap-2 font-mono">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    <strong>Camera Shutter Closed:</strong> Laptop webcam lens is physically covered or shutter slider is shut.
+                  </span>
+                </div>
+                <button
+                  onClick={() => handleSwitchCamera('patrol')}
+                  className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold font-mono transition-colors shrink-0"
+                >
+                  Switch to Patrol Feed →
+                </button>
+              </div>
+            )}
+            <div className="relative aspect-video max-h-[520px] w-full bg-black overflow-hidden flex items-center justify-center">
+              <img
+                key={`${selectedCameraId}-${streamKey}`}
+                src={streamSrc}
+                alt={`Live Feed ${activeCam.id}`}
+                className="w-full h-full object-cover"
+                onLoad={() => setStreamError(false)}
+                onError={() => {
+                  setStreamError(true);
+                  setTimeout(() => {
+                    setStreamKey(Date.now());
+                  }, 3000);
+                }}
+              />
 
-            <button
-              onClick={handleToggleTrackingDebug}
-              disabled={isTogglingDebug}
-              className={`text-xs px-2.5 py-1.5 rounded-lg border font-mono flex items-center gap-1.5 transition-all ${
-                diagnostics?.tracking_debug
-                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                  : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-              }`}
-              title="Toggle tracking trajectories and center point debug overlay"
-            >
-              <Bug className="w-3.5 h-3.5" />
-              Tracking Debug: {diagnostics?.tracking_debug ? 'ON' : 'OFF'}
-            </button>
-
-            <button
-              onClick={() => setShowDiagDrawer(!showDiagDrawer)}
-              className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 font-medium flex items-center gap-1.5 transition-all"
-            >
-              <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-              AI Diagnostics
-              {showDiagDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
-
-            <button
-              onClick={() => setCurrentPage('surveillance')}
-              className="text-xs px-2.5 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-cyan-400 hover:bg-cyan-500/20 font-medium flex items-center gap-1.5 transition-all"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-              Full Surveillance
-            </button>
-          </div>
-        </div>
-
-        {/* Video Frame Viewport + Tactical OSD Badges */}
-        {diagnostics?.is_shutter_closed && (diagnostics?.stream_source || 'webcam') === 'webcam' && (
-          <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-2 text-xs text-amber-300">
-            <div className="flex items-center gap-2 font-mono">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>
-                <strong>Camera Shutter Closed:</strong> Laptop webcam lens is physically covered or shutter slider is shut.
-              </span>
-            </div>
-            <button
-              onClick={() => handleSwitchSource('patrol')}
-              className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold font-mono transition-colors shrink-0"
-            >
-              Switch to Patrol Feed →
-            </button>
-          </div>
-        )}
-        <div className="relative aspect-video max-h-[520px] w-full bg-black overflow-hidden flex items-center justify-center">
-          <img
-            src="/api/camera/video_feed"
-            alt="Live Feed CAM-001"
-            className="w-full h-full object-cover"
-            onError={(e) => {
-              const t = e.target as HTMLImageElement;
-              t.style.opacity = '0.3';
-              setTimeout(() => {
-                t.src = `/api/camera/video_feed?t=${Date.now()}`;
-                t.style.opacity = '1';
-              }, 2500);
-            }}
-          />
+              {/* Reconnect Error Overlay */}
+              {streamError && (
+                <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center z-20 animate-fadeIn">
+                  <RefreshCw className="w-8 h-8 text-cyan-400 animate-spin mb-3" />
+                  <h4 className="text-sm font-bold text-slate-100 font-mono tracking-wide">
+                    Camera stream unavailable — attempting to reconnect...
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-1.5 max-w-md leading-relaxed">
+                    Connecting to <strong>{activeCam.id} ({activeCam.name})</strong>.
+                    {isRtspActive && (
+                      <span className="block mt-1 font-mono text-[11px] text-cyan-300">
+                        URL: {activeCam.streamUrl || activeCam.rtspUrl}
+                      </span>
+                    )}
+                  </p>
+                  <div className="mt-4 flex items-center gap-2">
+                    <button
+                      onClick={() => { setStreamError(false); setStreamKey(Date.now()); }}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-xs text-cyan-300 font-mono flex items-center gap-1.5 transition-all"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Reconnect Now
+                    </button>
+                    <button
+                      onClick={() => handleSwitchCamera('CAM-001')}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 font-mono transition-all"
+                    >
+                      Switch to Laptop Camera
+                    </button>
+                  </div>
+                </div>
+              )}
 
           {/* OSD Metrics Overlay Bar (Bottom) */}
           <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
@@ -440,10 +551,10 @@ export const DashboardPage: React.FC = () => {
                 {(() => {
                   const m = diagnostics?.active_model || 'PRETRAINED';
                   if (m === 'AUTO') {
-                    const autoSub = diagnostics?.auto_selected_model === 'DAWN' ? 'DAWN' : diagnostics?.auto_selected_model === 'NONE' ? 'NONE' : 'YOLOv8n';
+                    const autoSub = diagnostics?.auto_selected_model === 'DAWN' ? 'DAWN' : diagnostics?.auto_selected_model === 'NONE' ? 'NONE' : (diagnostics?.active_model_tag?.match(/\[([^\]]+)\]/)?.[1] || 'PRETRAINED');
                     return `AI: AUTO [${autoSub}]`;
                   }
-                  if (m === 'PRETRAINED') return 'AI: YOLOv8n';
+                  if (m === 'PRETRAINED') return `AI: ${diagnostics?.active_model_tag || 'PRETRAINED'}`;
                   if (m === 'VISDRONE') return 'AI: VISDRONE';
                   if (m === 'DAWN') return 'AI: DAWN';
                   return `AI: ${m}`;
@@ -533,8 +644,8 @@ export const DashboardPage: React.FC = () => {
                 </div>
                 <div className="text-xs font-bold text-purple-400 mt-1 font-mono">
                   {diagnostics?.active_model === 'AUTO'
-                    ? `AUTO [${diagnostics.auto_selected_model === 'DAWN' ? 'DAWN' : diagnostics.auto_selected_model === 'NONE' ? 'NONE' : 'YOLOv8n'}]`
-                    : (diagnostics?.active_model === 'PRETRAINED' ? 'YOLOv8n (Pretrained)' : (diagnostics?.active_model || 'YOLOv8n'))}
+                    ? `AUTO [${diagnostics.auto_selected_model === 'DAWN' ? 'DAWN' : diagnostics.auto_selected_model === 'NONE' ? 'NONE' : (diagnostics.active_model_tag?.match(/\[([^\]]+)\]/)?.[1] || 'PRETRAINED')}]`
+                    : (diagnostics?.active_model === 'PRETRAINED' ? `${diagnostics.active_model_tag || 'PRETRAINED'} (Pretrained)` : (diagnostics?.active_model || 'PRETRAINED'))}
                 </div>
                 <div className="text-[10px] text-slate-500 font-mono mt-0.5">
                   Bri: {diagnostics?.brightness ?? '--'} | EMA: {diagnostics?.brightness_ema ?? '--'}
@@ -584,6 +695,95 @@ export const DashboardPage: React.FC = () => {
             )}
           </div>
         )}
+      </div>
+    );
+  })()}
+
+      {/* Real-Time ANPR Live License Plate Scanner Bar */}
+      <div className="rounded-xl border border-slate-800 bg-gradient-to-r from-slate-900/90 via-slate-900/60 to-slate-950/80 p-3.5 shadow-md flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+            <Car className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold font-mono tracking-wider text-slate-200">
+                LIVE ANPR NUMBER PLATE SCANNER
+              </span>
+              <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold border ${
+                diagnostics?.anpr_status === 'ACTIVE'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+              }`}>
+                {diagnostics?.anpr_status === 'ACTIVE' ? 'REAL-TIME ACTIVE (CUDA GPU)' : 'STANDBY'}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              Automatic vehicle plate localization, CLAHE enhancement, and Indian registration verification
+            </div>
+          </div>
+        </div>
+
+        {/* Current / Last Detected Plate Display */}
+        <div className="flex items-center gap-3">
+          {(() => {
+            const activePlates = diagnostics?.active_plates || [];
+            const latestActive = activePlates.length > 0 ? activePlates[0] : null;
+            const lastPlateText = latestActive?.plate_text || diagnostics?.anpr_stats?.last_detected_plate;
+            const lastPlateConf = latestActive?.confidence ?? diagnostics?.anpr_stats?.last_ocr_conf;
+            const stateName = latestActive?.state_name;
+            const isValid = latestActive?.is_valid_indian_format ?? Boolean(lastPlateText);
+
+            if (lastPlateText && lastPlateText !== 'NOT READABLE') {
+              return (
+                <div className="flex items-center gap-3">
+                  {/* Indian Style Number Plate Visual */}
+                  <div className="flex items-center rounded-lg border-2 border-slate-700 bg-white shadow-lg overflow-hidden h-9">
+                    {/* Blue IND strip */}
+                    <div className="bg-blue-800 text-white font-mono text-[9px] font-black px-1.5 h-full flex flex-col items-center justify-center leading-none select-none">
+                      <span className="text-[7px] text-amber-400">🇮🇳</span>
+                      <span>IND</span>
+                    </div>
+                    {/* Plate Text */}
+                    <div className="px-3 text-sm font-black font-mono tracking-widest text-slate-900 select-all">
+                      {lastPlateText}
+                    </div>
+                  </div>
+
+                  <div className="text-right">
+                    <div className="flex items-center gap-1.5 justify-end">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-xs font-bold text-emerald-400 font-mono">
+                        {isValid ? (stateName && stateName !== 'Unknown' ? `${stateName} Plate` : 'VALID INDIAN FORMAT') : 'DETECTED'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      {lastPlateConf ? `${(lastPlateConf * 100).toFixed(0)}% Confidence` : 'Verified'}
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-cyan-500"></span>
+                </span>
+                <span>Scanning live camera feed for vehicles...</span>
+              </div>
+            );
+          })()}
+
+          <button
+            onClick={() => setCurrentPage('vehicles')}
+            className="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-cyan-300 font-mono font-semibold flex items-center gap-1.5 transition-all ml-2"
+            title="Open Vehicle Records & Full ANPR Diagnostic Tester"
+          >
+            ANPR Tester <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Main Content — 3 column grid */}

@@ -6,8 +6,12 @@ import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
 import { GlobalSearchModal } from './components/layout/GlobalSearchModal';
 import { BorderCrossingPopup } from './components/common/BorderCrossingPopup';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { BrowserCameraBridge } from './components/common/BrowserCameraBridge';
 
-// Pages
+// Pages — eagerly imported so all chunks are in the initial bundle.
+// Avoids "Loading page..." freeze caused by deferred chunk fetches failing
+// mid-session when the Vite HMR WebSocket drops.
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { LiveSurveillancePage } from './pages/LiveSurveillancePage';
@@ -27,7 +31,7 @@ import { VehiclesPage } from './pages/VehiclesPage';
 
 const AppContent: React.FC = () => {
   const { isAuthenticated } = useAuth();
-  const { currentPage } = useSurveillance();
+  const { currentPage, cameras, loadError } = useSurveillance();
 
   if (!isAuthenticated) {
     return <LoginPage />;
@@ -35,24 +39,29 @@ const AppContent: React.FC = () => {
 
   const renderActiveView = () => {
     switch (currentPage) {
-      case 'dashboard':             return <DashboardPage />;
-      case 'surveillance':          return <LiveSurveillancePage />;
-      case 'cameras':               return <CameraManagementPage />;
-      case 'border-map':            return <BorderMonitoringPage />;
-      case 'ai-detection':          return <AIDetectionPage />;
-      case 'video-enhancement':     return <VideoEnhancementPage />;
-      case 'person-matching':       return <PersonMatchingPage />;
-      case 'alerts':                return <AlertsPage />;
-      case 'incident-investigation':return <IncidentInvestigationPage />;
-      case 'event-history':         return <EventHistoryPage />;
-      case 'infrastructure':        return <InfrastructureHealthPage />;
-      case 'analytics':             return <AnalyticsPage />;
-      case 'reports':               return <ReportsPage />;
-      case 'settings':              return <SettingsPage />;
-      case 'vehicles':              return <VehiclesPage />;
-      default:                      return <DashboardPage />;
+      case 'dashboard':              return <DashboardPage />;
+      case 'surveillance':           return <LiveSurveillancePage />;
+      case 'cameras':                return <CameraManagementPage />;
+      case 'border-map':             return <BorderMonitoringPage />;
+      case 'ai-detection':           return <AIDetectionPage />;
+      case 'video-enhancement':      return <VideoEnhancementPage />;
+      case 'person-matching':        return <PersonMatchingPage />;
+      case 'alerts':                 return <AlertsPage />;
+      case 'incident-investigation': return <IncidentInvestigationPage />;
+      case 'event-history':          return <EventHistoryPage />;
+      case 'infrastructure':         return <InfrastructureHealthPage />;
+      case 'analytics':              return <AnalyticsPage />;
+      case 'reports':                return <ReportsPage />;
+      case 'settings':               return <SettingsPage />;
+      case 'vehicles':               return <VehiclesPage />;
+      default:                       return <DashboardPage />;
     }
   };
+
+  // Only show the error banner when we have NO cached data yet.
+  // If cameras already loaded once, transient poll failures are silent —
+  // the stale data is still useful and the backend will recover on its own.
+  const showBanner = loadError !== null && cameras.length === 0;
 
   return (
     <div
@@ -60,6 +69,7 @@ const AppContent: React.FC = () => {
       style={{ background: 'var(--bg)' }}
     >
       <Header />
+      <BrowserCameraBridge />
       <GlobalSearchModal />
       <BorderCrossingPopup />
       <div className="flex-1 flex overflow-hidden">
@@ -68,7 +78,14 @@ const AppContent: React.FC = () => {
           className="flex-1 overflow-y-auto p-4 md:p-5 relative"
           style={{ background: 'var(--bg)' }}
         >
-          {renderActiveView()}
+          {showBanner && (
+            <div role="alert" className="mb-3 px-3 py-2 rounded-md text-sm text-amber-400 bg-amber-400/10 border border-amber-400/20">
+              ⚠ {loadError}
+            </div>
+          )}
+          <ErrorBoundary>
+            {renderActiveView()}
+          </ErrorBoundary>
         </main>
       </div>
     </div>

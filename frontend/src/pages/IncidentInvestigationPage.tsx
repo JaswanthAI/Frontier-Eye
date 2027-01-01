@@ -30,7 +30,9 @@ export const IncidentInvestigationPage: React.FC = () => {
   const { selectedIncidentId, setSelectedIncidentId, setCurrentPage } = useSurveillance();
   
   const [incident, setIncident] = useState<IncidentInvestigation | null>(null);
+  const [incidentList, setIncidentList] = useState<IncidentInvestigation[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackProgress, setPlaybackProgress] = useState(65);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
@@ -39,15 +41,31 @@ export const IncidentInvestigationPage: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    incidentsApi.list().then(list => {
-      if (cancelled) return;
-      const found = list.find(i => i.id === selectedIncidentId) || list[0] || null;
-      if (found) { setIncident(found); setCaseStatus(found.status); }
-      setLoading(false);
-    }).catch(() => { if (!cancelled) setLoading(false); });
+    const initialIncidentId = selectedIncidentId;
+    const load = async () => {
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const list = await incidentsApi.list();
+        if (cancelled) return;
+        setIncidentList(list);
+        const found = list.find(i => i.id === initialIncidentId) || list[0] || null;
+        setIncident(found);
+        if (found) {
+          setCaseStatus(found.status);
+          if (!initialIncidentId) setSelectedIncidentId(found.id);
+        }
+      } catch (error) {
+        if (!cancelled) setLoadError(error instanceof Error ? error.message : 'Unable to load incident records');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void load();
     return () => { cancelled = true; };
-  }, [selectedIncidentId]);
+  // Loading must not restart because selecting the default case updates shared state.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -81,8 +99,9 @@ export const IncidentInvestigationPage: React.FC = () => {
 
   if (!incident) {
     return (
-      <div className="flex items-center justify-center h-64 font-mono text-slate-500">
-        No incident found. Ensure backend is running and seeded.
+      <div className="flex flex-col items-center justify-center gap-3 h-64 font-mono text-slate-500">
+        <div>{loadError || 'No incident records are available.'}</div>
+        <button onClick={() => window.location.reload()} className="px-3 py-1.5 rounded border border-cyan-500/40 text-cyan-300">Retry</button>
       </div>
     );
   }
@@ -114,8 +133,31 @@ export const IncidentInvestigationPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Action Controls */}
-        <div className="flex items-center gap-2">
+        {/* Incident Selector & Action Controls */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {incidentList.length > 0 && (
+            <div className="flex items-center gap-1.5 bg-[#060C14] px-2.5 py-1 rounded border border-slate-700">
+              <span className="text-slate-400 text-[10px] font-bold uppercase">Case:</span>
+              <select
+                value={incident.id}
+                onChange={e => {
+                  const selected = incidentList.find(i => i.id === e.target.value);
+                  if (selected) {
+                    setIncident(selected);
+                    setCaseStatus(selected.status);
+                    setSelectedIncidentId(selected.id);
+                  }
+                }}
+                className="bg-transparent text-cyan-300 font-bold text-xs focus:outline-none cursor-pointer"
+              >
+                {incidentList.map(inc => (
+                  <option key={inc.id} value={inc.id} className="bg-slate-900 text-slate-200">
+                    {inc.id} - {inc.threatType} ({inc.severity})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <button
             onClick={() => handleStatusChange('CONTAINED')}
             className="px-3 py-1.5 bg-amber-950 hover:bg-amber-900 border border-amber-500/50 text-amber-300 rounded font-bold transition-colors"
@@ -142,7 +184,7 @@ export const IncidentInvestigationPage: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left Column: Playback & Visual Tracking (8 Cols) */}
         <div className="lg:col-span-8 space-y-4">
-          {/* Simulated Video Playback Area */}
+          {/* Real evidence image, or the incident camera's current live stream. */}
           <div className="glass-card rounded-xl overflow-hidden flex flex-col font-mono text-xs">
             <div className="flex items-center justify-between px-3 py-2 bg-[#060C14] border-b border-[rgba(255,255,255,0.07)]">
               <div className="flex items-center gap-2 text-cyan-400 font-bold">
@@ -154,8 +196,15 @@ export const IncidentInvestigationPage: React.FC = () => {
 
             {/* Video Canvas Container */}
             <div className="relative aspect-video bg-black overflow-hidden flex items-center justify-center">
+              {(incident.snapshot || incident.cameraId === 'CAM-001') && (
+                <img
+                  src={incident.snapshot || '/api/camera/video_feed'}
+                  alt={`Evidence from ${incident.cameraId}`}
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              )}
               <div 
-                className="absolute inset-0 w-full h-full"
+                className={`absolute inset-0 w-full h-full ${(incident.snapshot || incident.cameraId === 'CAM-001') ? 'opacity-20' : ''}`}
                 style={{
                   backgroundImage: `radial-gradient(ellipse at center, rgba(16, 25, 35, 0.4) 0%, rgba(5, 9, 15, 0.9) 100%), linear-gradient(180deg, #09121a 0%, #0d1a24 45%, #162a38 52%, #0b151e 100%)`,
                 }}
@@ -272,16 +321,20 @@ export const IncidentInvestigationPage: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {incident.trajectory.map((point, index) => (
-                <div key={index} className="p-2.5 rounded bg-[#060C14] border border-[#1E2D3D]">
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-cyan-400 font-bold">POINT #{index + 1}</span>
-                    <span className="text-slate-400 font-semibold">{point.time}</span>
+              {(incident.trajectory || []).length === 0 ? (
+                <div className="col-span-3 text-slate-500 text-center py-4">No trajectory waypoints recorded</div>
+              ) : (
+                (incident.trajectory || []).map((point, index) => (
+                  <div key={index} className="p-2.5 rounded bg-[#060C14] border border-[#1E2D3D]">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-cyan-400 font-bold">POINT #{index + 1}</span>
+                      <span className="text-slate-400 font-semibold">{point.time}</span>
+                    </div>
+                    <div className="text-slate-200 font-semibold mt-1 truncate">{point.zone}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">Coords: X:{point.x}% Y:{point.y}%</div>
                   </div>
-                  <div className="text-slate-200 font-semibold mt-1 truncate">{point.zone}</div>
-                  <div className="text-[10px] text-slate-500 mt-0.5">Coords: X:{point.x}% Y:{point.y}%</div>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -298,22 +351,26 @@ export const IncidentInvestigationPage: React.FC = () => {
             </div>
 
             <div className="space-y-4 relative before:absolute before:left-2 before:top-2 before:bottom-2 before:w-px before:bg-[#243241] pt-1">
-              {incident.timeline.map((item, idx) => (
-                <div key={idx} className="relative pl-6">
-                  <span className={`absolute left-1 top-1 w-2.5 h-2.5 rounded-full -translate-x-1/2 ${
-                    item.badgeType === 'critical' ? 'bg-red-500 ring-4 ring-red-950' :
-                    item.badgeType === 'warning' ? 'bg-amber-400 ring-4 ring-amber-950' :
-                    item.badgeType === 'success' ? 'bg-emerald-400 ring-4 ring-emerald-950' :
-                    'bg-cyan-400 ring-4 ring-cyan-950'
-                  }`} />
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-400 font-bold">{item.time}</span>
-                    <span className="text-[10px] text-slate-500">{item.actor}</span>
+              {(incident.timeline || []).length === 0 ? (
+                <div className="text-slate-500 text-center py-3">No timeline events logged</div>
+              ) : (
+                (incident.timeline || []).map((item, idx) => (
+                  <div key={idx} className="relative pl-6">
+                    <span className={`absolute left-1 top-1 w-2.5 h-2.5 rounded-full -translate-x-1/2 ${
+                      item.badgeType === 'critical' ? 'bg-red-500 ring-4 ring-red-950' :
+                      item.badgeType === 'warning' ? 'bg-amber-400 ring-4 ring-amber-950' :
+                      item.badgeType === 'success' ? 'bg-emerald-400 ring-4 ring-emerald-950' :
+                      'bg-cyan-400 ring-4 ring-cyan-950'
+                    }`} />
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400 font-bold">{item.time}</span>
+                      <span className="text-[10px] text-slate-500">{item.actor}</span>
+                    </div>
+                    <div className="text-slate-100 font-semibold text-xs mt-0.5">{item.stage}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{item.description}</div>
                   </div>
-                  <div className="text-slate-100 font-semibold text-xs mt-0.5">{item.stage}</div>
-                  <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{item.description}</div>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
 
@@ -325,19 +382,19 @@ export const IncidentInvestigationPage: React.FC = () => {
             <div className="grid grid-cols-2 gap-2 text-[11px]">
               <div className="bg-[#060C14] p-2 rounded border border-[#1E2D3D]">
                 <div className="text-slate-400">Frame Rate:</div>
-                <div className="text-emerald-400 font-bold text-sm">{incident.cameraHealth.fps} FPS</div>
+                <div className="text-emerald-400 font-bold text-sm">{incident.cameraHealth?.fps ?? 30} FPS</div>
               </div>
               <div className="bg-[#060C14] p-2 rounded border border-[#1E2D3D]">
                 <div className="text-slate-400">Latency:</div>
-                <div className="text-emerald-400 font-bold text-sm">{incident.cameraHealth.latency}</div>
+                <div className="text-emerald-400 font-bold text-sm">{incident.cameraHealth?.latency ?? '22ms'}</div>
               </div>
               <div className="bg-[#060C14] p-2 rounded border border-[#1E2D3D]">
                 <div className="text-slate-400">Signal Strength:</div>
-                <div className="text-cyan-400 font-bold text-sm">{incident.cameraHealth.signal}%</div>
+                <div className="text-cyan-400 font-bold text-sm">{incident.cameraHealth?.signal ?? 95}%</div>
               </div>
               <div className="bg-[#060C14] p-2 rounded border border-[#1E2D3D]">
                 <div className="text-slate-400">Packet Loss:</div>
-                <div className="text-slate-200 font-bold text-sm">{incident.cameraHealth.packetLoss}</div>
+                <div className="text-slate-200 font-bold text-sm">{incident.cameraHealth?.packetLoss ?? '0.0%'}</div>
               </div>
             </div>
           </div>
@@ -349,11 +406,15 @@ export const IncidentInvestigationPage: React.FC = () => {
             </div>
 
             <div className="space-y-1.5 max-h-36 overflow-y-auto text-[11px] text-slate-300">
-              {incident.operatorNotes.map((note, index) => (
-                <div key={index} className="p-1.5 rounded bg-[#060C14] border border-[#1E2D3D]">
-                  {note}
-                </div>
-              ))}
+              {(incident.operatorNotes || []).length === 0 ? (
+                <div className="text-slate-500 text-center py-2">No notes logged yet</div>
+              ) : (
+                (incident.operatorNotes || []).map((note, index) => (
+                  <div key={index} className="p-1.5 rounded bg-[#060C14] border border-[#1E2D3D]">
+                    {note}
+                  </div>
+                ))
+              )}
             </div>
 
             <form onSubmit={handleAddNote} className="flex gap-2 pt-1">

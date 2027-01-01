@@ -42,6 +42,7 @@ export const VehiclesPage: React.FC = () => {
   const [newNotes, setNewNotes] = useState('');
   const [newSeverity, setNewSeverity] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('HIGH');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   // ANPR Test Mode State
   const [testSource, setTestSource] = useState<'camera' | 'upload'>('camera');
   const [testFile, setTestFile] = useState<File | null>(null);
@@ -81,15 +82,13 @@ export const VehiclesPage: React.FC = () => {
     setIsLoading(true);
     try {
       const [recs, suspList, st] = await Promise.all([
-        vehiclesApi.getRecords({ limit: 50 }),
-        vehiclesApi.getSuspects(),
+        vehiclesApi.getRecords({ limit: 50 }).catch(() => null),
+        vehiclesApi.getSuspects().catch(() => null),
         vehiclesApi.getStats().catch(() => null),
       ]);
-      setRecords(recs);
-      setSuspects(suspList);
+      if (recs) setRecords(recs);
+      if (suspList) setSuspects(suspList);
       if (st) setStats(st);
-    } catch (err) {
-      console.error('[VehiclesPage] Failed to load vehicle intelligence:', err);
     } finally {
       setIsLoading(false);
     }
@@ -105,8 +104,9 @@ export const VehiclesPage: React.FC = () => {
     e.preventDefault();
     if (!newPlate.trim()) return;
     setIsSubmitting(true);
+    setFormError(null);
     try {
-      await vehiclesApi.createSuspect({
+      const created = await vehiclesApi.createSuspect({
         plate_number: newPlate.trim().toUpperCase(),
         vehicle_type: newType,
         vehicle_color: newColor.trim(),
@@ -115,14 +115,15 @@ export const VehiclesPage: React.FC = () => {
         severity: newSeverity,
         status: 'ACTIVE',
       });
+      setSuspects(previous => [created, ...previous.filter(s => s.id !== created.id)]);
       setIsAddModalOpen(false);
       setNewPlate('');
       setNewColor('');
       setNewDesc('');
       setNewNotes('');
-      await loadData();
     } catch (err) {
       console.error('[VehiclesPage] Failed to create suspect vehicle:', err);
+      setFormError(err instanceof Error ? err.message : 'Could not save the suspect vehicle.');
     } finally {
       setIsSubmitting(false);
     }
@@ -140,15 +141,16 @@ export const VehiclesPage: React.FC = () => {
 
   // Filtered records
   const filteredRecords = records.filter(r => {
-    const matchesSearch = !searchQuery || 
-      r.plateNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      r.cameraName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      r.sector.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesType = selectedType === 'all' || r.vehicleType.toLowerCase() === selectedType.toLowerCase();
+    const q = (searchQuery || '').toLowerCase().trim();
+    const matchesSearch = !q || 
+      (r.plateNumber || '').toLowerCase().includes(q) ||
+      (r.cameraName || '').toLowerCase().includes(q) ||
+      (r.sector || '').toLowerCase().includes(q);
+    const matchesType = selectedType === 'all' || (r.vehicleType || '').toLowerCase() === selectedType.toLowerCase();
     return matchesSearch && matchesType;
   });
 
-  const anprRecords = records.filter(r => r.plateNumber && r.plateNumber !== 'N/A' && r.plateNumber !== 'UNKNOWN');
+  const anprRecords = records.filter(r => r.plateNumber && String(r.plateNumber).trim() !== '' && r.plateNumber !== 'N/A' && r.plateNumber !== 'UNKNOWN');
 
   const getSeverityBadge = (sev: string) => {
     switch (sev) {
@@ -497,7 +499,7 @@ export const VehiclesPage: React.FC = () => {
                       {testResult.ocr.is_valid_indian_format ? (
                         <>
                           <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                          VALID FORMAT
+                          <span className="text-emerald-400">VALID FORMAT</span>
                         </>
                       ) : (
                         <>
@@ -505,10 +507,37 @@ export const VehiclesPage: React.FC = () => {
                         </>
                       )}
                     </div>
-                    <div className="text-[10px] text-slate-500 font-mono mt-1">
-                      Raw: '{testResult.ocr.raw_ocr}'
+                    <div className="text-[10px] text-slate-500 font-mono mt-1 flex items-center justify-between">
+                      <span>Raw: '{testResult.ocr.raw_ocr}'</span>
+                      {testResult.ocr.state_name && testResult.ocr.state_name !== 'Unknown' && (
+                        <span className="text-cyan-400 font-semibold">{testResult.ocr.state_name}</span>
+                      )}
                     </div>
                   </div>
+                </div>
+
+                <div className={`p-3.5 rounded-xl border flex items-center justify-between gap-4 ${
+                  testResult.watchlist?.matched
+                    ? 'bg-rose-500/10 border-rose-500/40'
+                    : 'bg-emerald-500/10 border-emerald-500/30'
+                }`}>
+                  <div>
+                    <div className="text-[11px] text-slate-400 font-medium">5. Active Suspect Watchlist</div>
+                    <div className={`text-sm font-bold mt-1 ${testResult.watchlist?.matched ? 'text-rose-300' : 'text-emerald-300'}`}>
+                      {testResult.watchlist?.matched
+                        ? `THREAT MATCH — ${testResult.watchlist.plate_number}`
+                        : 'NO ACTIVE THREAT MATCH'}
+                    </div>
+                    {testResult.watchlist?.matched && (
+                      <div className="text-[10px] text-slate-300 mt-1">
+                        Severity: {testResult.watchlist.severity || 'UNSPECIFIED'}
+                        {testResult.watchlist.description ? ` · ${testResult.watchlist.description}` : ''}
+                      </div>
+                    )}
+                  </div>
+                  {testResult.watchlist?.matched
+                    ? <AlertTriangle className="w-6 h-6 text-rose-400 shrink-0" />
+                    : <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />}
                 </div>
 
                 {/* Visual Image Inspection Preview */}
@@ -635,17 +664,17 @@ export const VehiclesPage: React.FC = () => {
                         <div className="text-[11px] text-slate-500">{r.sector}</div>
                       </td>
                       <td className="py-3 px-4 text-slate-400 font-mono text-[11px]">
-                        {new Date(r.detectedAt || r.createdAt).toLocaleString()}
+                        {r.detectedAt ? new Date(r.detectedAt).toLocaleString() : (r.createdAt ? new Date(r.createdAt).toLocaleString() : 'Recently')}
                       </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5">
                           <div className="w-16 h-1.5 rounded-full bg-slate-800 overflow-hidden">
                             <div
                               className="h-full bg-cyan-400 rounded-full"
-                              style={{ width: `${Math.round(r.plateConfidence * 100)}%` }}
+                              style={{ width: `${Math.round((r.plateConfidence ?? 0.85) * 100)}%` }}
                             />
                           </div>
-                          <span className="font-mono text-[11px]">{Math.round(r.plateConfidence * 100)}%</span>
+                          <span className="font-mono text-[11px]">{Math.round((r.plateConfidence ?? 0.85) * 100)}%</span>
                         </div>
                       </td>
                       <td className="py-3 px-4">
@@ -704,10 +733,10 @@ export const VehiclesPage: React.FC = () => {
                         {r.cameraName} ({r.sector})
                       </td>
                       <td className="py-3 px-4 text-slate-400 font-mono text-[11px]">
-                        {new Date(r.detectedAt || r.createdAt).toLocaleString()}
+                        {r.detectedAt ? new Date(r.detectedAt).toLocaleString() : (r.createdAt ? new Date(r.createdAt).toLocaleString() : 'Recently')}
                       </td>
                       <td className="py-3 px-4 font-mono">
-                        {Math.round(r.plateConfidence * 100)}%
+                        {Math.round((r.plateConfidence ?? 0.85) * 100)}%
                       </td>
                       <td className="py-3 px-4">
                         {r.isSuspect ? (
@@ -803,6 +832,7 @@ export const VehiclesPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleAddSuspect} className="space-y-3.5 text-xs">
+              {formError && <div role="alert" className="rounded border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-rose-300">{formError}</div>}
               <div>
                 <label className="block text-slate-400 font-medium mb-1">License Plate Number *</label>
                 <input

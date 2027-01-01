@@ -4,7 +4,7 @@ import { Alert, AlertStatus } from '../types/alert';
 import { camerasApi } from '../api/camerasApi';
 import { alertsApi } from '../api/alertsApi';
 
-export type NavigationPage = 
+export type NavigationPage =
   | 'dashboard'
   | 'surveillance'
   | 'cameras'
@@ -44,6 +44,8 @@ export interface ActiveCrossingThreat {
 }
 
 interface SurveillanceContextType {
+  isLoading: boolean;
+  loadError: string | null;
   currentPage: NavigationPage;
   setCurrentPage: (page: NavigationPage) => void;
   cameras: Camera[];
@@ -78,8 +80,8 @@ interface SurveillanceContextType {
   dismissCrossingThreat: () => void;
   triggerAlarmSound: () => Promise<boolean>;
   activityFeed: ActivityEvent[];
-  acknowledgeAlert: (id: string) => void;
-  resolveAlert: (id: string) => void;
+  acknowledgeAlert: (id: string) => Promise<void>;
+  resolveAlert: (id: string) => Promise<void>;
   togglePinCamera: (id: string) => void;
   restartCamera: (id: string) => void;
   testCameraSignal: (id: string) => void;
@@ -95,7 +97,38 @@ interface SurveillanceContextType {
 const SurveillanceContext = createContext<SurveillanceContextType | undefined>(undefined);
 
 export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [currentPage, setCurrentPage] = useState<NavigationPage>('dashboard');
+  const getPageFromHash = (): NavigationPage => {
+    try {
+      const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+      const validPages: NavigationPage[] = [
+        'dashboard', 'surveillance', 'cameras', 'border-map',
+        'ai-detection', 'video-enhancement', 'person-matching',
+        'alerts', 'incident-investigation', 'event-history',
+        'infrastructure', 'analytics', 'reports', 'settings', 'vehicles'
+      ];
+      return validPages.includes(hash as NavigationPage) ? (hash as NavigationPage) : 'dashboard';
+    } catch {
+      return 'dashboard';
+    }
+  };
+
+  const [currentPage, setCurrentPageState] = useState<NavigationPage>(getPageFromHash);
+
+  const setCurrentPage = (page: NavigationPage) => {
+    setCurrentPageState(page);
+    try {
+      window.location.hash = `#/${page}`;
+    } catch { }
+  };
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setCurrentPageState(getPageFromHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -121,7 +154,7 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setNotificationsEnabledState(val);
     try {
       localStorage.setItem('surv_notifications_enabled', String(val));
-    } catch {}
+    } catch { }
   };
 
   const [threatAlarmEnabled, setThreatAlarmEnabledState] = useState<boolean>(() => {
@@ -137,7 +170,7 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setThreatAlarmEnabledState(val);
     try {
       localStorage.setItem('surv_alarm_sound_enabled', String(val));
-    } catch {}
+    } catch { }
   };
 
   const [activeCrossingThreat, setActiveCrossingThreat] = useState<ActiveCrossingThreat | null>(null);
@@ -152,7 +185,7 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
         audioRef.current = new Audio('/alarm.wav');
       }
       audioRef.current.currentTime = 0;
-      audioRef.current.volume = 0.85;
+      audioRef.current.volume = Number(localStorage.getItem('surv_alarm_volume') ?? 0.85);
       await audioRef.current.play();
       return true;
     } catch (err) {
@@ -164,6 +197,8 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
   // Track alert IDs to notify on newly arrived events
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const isInitialAlertLoadRef = useRef<boolean>(true);
+  // Only show error banner after 3 consecutive total failures (both cameras + alerts)
+  const consecutiveFailsRef = useRef<number>(0);
 
   // KPI counts — derived from real data only
   const [peopleDetectedCount, setPeopleDetectedCount] = useState<number>(0);
@@ -186,7 +221,7 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
   useEffect(() => {
     const updateClock = () => {
       const now = new Date();
-      
+
       const istTimeStr = new Intl.DateTimeFormat('en-IN', {
         timeZone: 'Asia/Kolkata',
         hour: '2-digit',
@@ -233,92 +268,130 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
   // Fetch cameras and alerts from backend — no mock fallback
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     const loadAll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const [cams, alts] = await Promise.all([camerasApi.list(), alertsApi.list()]);
+        const [camResult, alertResult] = await Promise.allSettled([
+          camerasApi.list(),
+          alertsApi.list(),
+        ]);
         if (cancelled) return;
-        setCameras(cams);
-        setAlerts(alts);
 
-        // KPI counts from real camera data
-        const people = cams.reduce((s, c) => s + (c.detectedPeople || 0), 0);
-        const vehicles = cams.reduce((s, c) => s + (c.detectedVehicles || 0), 0);
-        const crossings = alts.filter(a =>
-          (a.alertType === 'Unauthorized Border Crossing' || a.alertType === 'Border Crossing' || a.description?.includes('BORDER CROSSING')) && a.status === 'ACTIVE'
-        ).length;
-        const infraIssues = alts.filter(a =>
-          a.alertType === 'Camera Disconnected' || a.alertType === 'Camera Blocked'
-        ).length;
+        const camOk = camResult.status === 'fulfilled';
+        const altOk = alertResult.status === 'fulfilled';
 
-        setPeopleDetectedCount(people);
-        setVehiclesDetectedCount(vehicles);
-        setBorderCrossingsCount(crossings);
-        setInfrastructureIssuesCount(infraIssues);
+        if (!camOk && !altOk) {
+          consecutiveFailsRef.current += 1;
+          // Only show the banner when:
+          // 1. We have NO cached camera data at all (first-load failure), OR
+          // 2. 10+ consecutive total failures (prolonged backend outage)
+          // This prevents noisy transient-error banners while data is still displayed.
+          if (consecutiveFailsRef.current >= 10) {
+            setLoadError('Backend unavailable. Retrying automatically.');
+          }
+        } else {
+          consecutiveFailsRef.current = 0;
+          setLoadError(null);
+        }
 
-        // Detect newly arrived crossing alerts for real-time popup and alarm
-        const activeCrossings = alts.filter(a =>
-          (a.alertType === 'Unauthorized Border Crossing' || a.alertType === 'Border Crossing' || a.description?.includes('BORDER CROSSING')) &&
-          a.status === 'ACTIVE'
-        );
+        const cams = camOk ? (camResult as PromiseFulfilledResult<Camera[]>).value : null;
+        const alts = altOk ? (alertResult as PromiseFulfilledResult<typeof alerts>).value : null;
 
-        if (!isInitialAlertLoadRef.current) {
-          for (const ca of activeCrossings) {
-            if (!seenAlertIdsRef.current.has(ca.id)) {
-              let direction = 'BORDER A → BORDER B';
-              if (ca.description?.includes('BORDER B → BORDER A')) {
-                direction = 'BORDER B → BORDER A';
-              } else if (ca.description?.includes('BORDER A → BORDER B')) {
-                direction = 'BORDER A → BORDER B';
+        if (cams) setCameras(cams);
+        if (alts) setAlerts(alts);
+
+        // KPI counts — use whatever data we have
+        if (cams) {
+          setPeopleDetectedCount(cams.reduce((s, c) => s + (c.detectedPeople || 0), 0));
+          setVehiclesDetectedCount(cams.reduce((s, c) => s + (c.detectedVehicles || 0), 0));
+        }
+        if (alts) {
+          setBorderCrossingsCount(
+            alts.filter(a =>
+              (a.alertType === 'Unauthorized Border Crossing' ||
+                a.alertType === 'Border Crossing' ||
+                a.description?.includes('BORDER CROSSING')) &&
+              a.status === 'ACTIVE'
+            ).length
+          );
+          setInfrastructureIssuesCount(
+            alts.filter(a =>
+              a.alertType === 'Camera Disconnected' || a.alertType === 'Camera Blocked'
+            ).length
+          );
+        }
+
+        // New crossing threat popup + alarm (only on fresh alerts)
+        if (alts) {
+          const activeCrossings = alts.filter(a =>
+            (a.alertType === 'Unauthorized Border Crossing' ||
+              a.alertType === 'Border Crossing' ||
+              a.alertType === 'Person of Interest Match' ||
+              a.description?.includes('BORDER CROSSING')) &&
+            a.status === 'ACTIVE'
+          );
+
+          if (!isInitialAlertLoadRef.current) {
+            for (const ca of activeCrossings) {
+              if (!seenAlertIdsRef.current.has(ca.id)) {
+                let direction = 'BORDER A → BORDER B';
+                if (ca.description?.includes('BORDER B → BORDER A')) {
+                  direction = 'BORDER B → BORDER A';
+                } else if (ca.description?.includes('BORDER A → BORDER B')) {
+                  direction = 'BORDER A → BORDER B';
+                }
+                if (notificationsEnabled) {
+                  setActiveCrossingThreat({
+                    id: ca.id,
+                    camera: ca.camera || ca.cameraId || 'CAM-001',
+                    trackingId: ca.trackingId || 'N/A',
+                    direction,
+                    severity: ca.severity || 'HIGH',
+                    timestamp: ca.timestamp
+                      ? (ca.timestamp.includes('T')
+                        ? ca.timestamp.split('T')[1].slice(0, 8)
+                        : ca.timestamp.slice(11, 19))
+                      : new Date().toLocaleTimeString(),
+                    snapshotUrl: ca.snapshotUrl,
+                  });
+                }
+                if (threatAlarmEnabled) triggerAlarmSound();
+                break;
               }
-
-              if (notificationsEnabled) {
-                setActiveCrossingThreat({
-                  id: ca.id,
-                  camera: ca.camera || ca.cameraId || 'CAM-001',
-                  trackingId: ca.trackingId || 'N/A',
-                  direction: direction,
-                  severity: ca.severity || 'HIGH',
-                  timestamp: ca.timestamp ? (ca.timestamp.includes('T') ? ca.timestamp.split('T')[1].slice(0, 8) : ca.timestamp.slice(11, 19)) : new Date().toLocaleTimeString(),
-                  snapshotUrl: ca.snapshotUrl,
-                });
-              }
-
-              if (threatAlarmEnabled) {
-                triggerAlarmSound();
-              }
-              break;
             }
           }
-        }
-        isInitialAlertLoadRef.current = false;
-        seenAlertIdsRef.current = new Set(alts.map(a => a.id));
+          isInitialAlertLoadRef.current = false;
+          seenAlertIdsRef.current = new Set(alts.map(a => a.id));
 
-        // Build activity feed from real alerts (newest first, max 20 items)
-        const feedEvents: ActivityEvent[] = alts
-          .slice(0, 20)
-          .map(a => ({
-            id: `alt-${a.id}`,
-            time: a.timestamp || new Date(a.createdAt || '').toTimeString().split(' ')[0],
-            type: a.severity === 'CRITICAL' ? 'critical'
-              : a.severity === 'HIGH' ? 'warning'
-              : a.severity === 'MEDIUM' ? 'warning'
-              : 'info',
-            title: a.alertType,
-            camera: a.cameraId,
-            sector: a.sector,
-            trackingId: a.trackingId || undefined,
-          }));
-        setActivityFeed(feedEvents);
+          // Activity feed from real alerts (newest first, max 20)
+          setActivityFeed(
+            alts.slice(0, 20).map(a => ({
+              id: `alt-${a.id}`,
+              time: a.timestamp || new Date(a.createdAt || '').toTimeString().split(' ')[0],
+              type: a.severity === 'CRITICAL' ? 'critical'
+                : a.severity === 'HIGH' || a.severity === 'MEDIUM' ? 'warning'
+                  : 'info',
+              title: a.alertType,
+              camera: a.cameraId,
+              sector: a.sector,
+              trackingId: a.trackingId || undefined,
+            } as ActivityEvent))
+          );
+        }
 
       } catch (err) {
         console.error('[SurveillanceContext] Failed to load data from backend:', err);
       } finally {
+        inFlight = false;
         if (!cancelled) setIsLoading(false);
       }
     };
     loadAll();
-    // Refresh every 2 seconds for real-time camera counts & detections
-    const interval = setInterval(loadAll, 2_000);
+    // Keep the control-plane polling light; live video uses MJPEG/WebSocket.
+    // A long interval prevents slow/offline cameras from piling up requests.
+    const interval = setInterval(loadAll, 10_000);
     return () => { cancelled = true; clearInterval(interval); };
   }, [notificationsEnabled, threatAlarmEnabled, triggerAlarmSound]);
 
@@ -339,6 +412,7 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start();
+      osc.onended = () => { void ctx.close(); };
       osc.stop(ctx.currentTime + 0.15);
     } catch {
       // Audio context might be restricted before user interaction
@@ -358,37 +432,40 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, []);
 
   // Alert management actions — optimistic local update + backend sync
-  const acknowledgeAlert = (id: string) => {
-    setAlerts(prev => prev.map(a => a.id === id ? { ...a, status: 'ACKNOWLEDGED' } : a));
-    alertsApi.acknowledge(id).catch(() => { /* backend sync failed silently */ });
+  const acknowledgeAlert = async (id: string) => {
+    try {
+      const updated = await alertsApi.acknowledge(id);
+      setAlerts(prev => prev.map(a => a.id === id ? updated : a));
+    } catch (err) {
+      setLoadError(String(err instanceof Error ? err.message : err));
+      throw err;
+    }
   };
-
-  const resolveAlert = (id: string) => {
-    setAlerts(prev => prev.map(a => a.id === id ? { ...a, status: 'RESOLVED' } : a));
-    alertsApi.resolve(id).catch(() => { /* backend sync failed silently */ });
+  const resolveAlert = async (id: string) => {
+    try {
+      const updated = await alertsApi.resolve(id);
+      setAlerts(prev => prev.map(a => a.id === id ? updated : a));
+    } catch (err) {
+      setLoadError(String(err instanceof Error ? err.message : err));
+      throw err;
+    }
   };
 
   const togglePinCamera = (id: string) => {
     setCameras(prev => prev.map(c => c.id === id ? { ...c, isPinned: !c.isPinned } : c));
     const cam = cameras.find(c => c.id === id);
     if (cam) {
-      camerasApi.updatePin(id, !cam.isPinned).catch(() => {});
+      camerasApi.updatePin(id, !cam.isPinned).catch(() => { });
     }
   };
 
   const restartCamera = (id: string) => {
-    // Local optimistic update — real state comes from backend on next refresh
-    setCameras(prev => prev.map(c => {
-      if (c.id !== id) return c;
-      return { ...c, status: 'ONLINE' as CameraStatus, signalQuality: 90, fps: 15 };
-    }));
+    camerasApi.reconnect(id).then(() => camerasApi.list()).then(setCameras)
+      .catch(err => setLoadError(String(err.message || err)));
   };
-
   const testCameraSignal = (id: string) => {
-    setCameras(prev => prev.map(c => {
-      if (c.id !== id) return c;
-      return { ...c, signalQuality: Math.min(100, Math.max(75, c.signalQuality + 5)) };
-    }));
+    camerasApi.getHealth(id).then(() => camerasApi.list()).then(setCameras)
+      .catch(err => setLoadError(String(err.message || err)));
   };
 
   // Derive active threat count and overall Threat Level from real alert data
@@ -407,6 +484,8 @@ export const SurveillanceProvider: React.FC<{ children: React.ReactNode }> = ({ 
   return (
     <SurveillanceContext.Provider
       value={{
+        isLoading,
+        loadError,
         currentPage,
         setCurrentPage,
         cameras,

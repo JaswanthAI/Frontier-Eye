@@ -109,7 +109,7 @@ export const vehiclesApi = {
 
   getAnprRecords: async (params?: { query?: string; limit?: number }): Promise<VehicleRecord[]> => {
     const qs = new URLSearchParams();
-    if (params?.query) qs.set('query', params.query);
+    if (params?.query) qs.set('plate_number', params.query);
     if (params?.limit) qs.set('limit', String(params.limit));
     const query = qs.toString() ? `?${qs}` : '';
     const res = await api.get<BackendVehicleRecord[]>(`/vehicles/anpr${query}`);

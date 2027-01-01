@@ -83,7 +83,7 @@ class CameraBase(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     location: str = ""
     sector: str = "Sector 1 - North Outpost"
-    status: str = "ONLINE"
+    status: str = "OFFLINE"
     signal_quality: int = Field(default=90, ge=0, le=100)
     video_quality: str = "1080p HD"
     fps: int = Field(default=30, ge=0, le=120)
@@ -110,17 +110,20 @@ class CameraBase(BaseModel):
 
 
 class CameraCreate(CameraBase):
-    id: str = ""  # e.g. "CAM-011", auto-assigned if empty
+    id: str = Field(default="", max_length=20)
 
 
 class CameraUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=160)
     location: str | None = None
     sector: str | None = None
     status: str | None = None
     signal_quality: int | None = None
     video_quality: str | None = None
-    fps: int | None = None
+    fps: int | None = Field(default=None, ge=0, le=120)
+    resolution: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
     ai_processing: bool | None = None
     is_pinned: bool | None = None
     threat_level: str | None = None
@@ -152,13 +155,15 @@ class CameraRead(CameraBase):
     detections: list[BoundingBoxSchema] = []
     created_at: datetime
     updated_at: datetime
+    connection_state: str = "offline"
+    connection_error: str | None = None
 
     @model_validator(mode="before")
     @classmethod
     def coerce_none_strings(cls, data: Any) -> Any:
         """Coerce NULL DB values → empty string so Pydantic str validation passes."""
         if hasattr(data, "__dict__"):
-            obj = data.__dict__
+            obj = dict(data.__dict__)
         else:
             obj = dict(data) if isinstance(data, dict) else {}
         for field in ("stream_url", "stream_username", "stream_password", "rtsp_url",

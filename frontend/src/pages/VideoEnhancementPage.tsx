@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useSurveillance } from '../context/SurveillanceContext';
 import { 
   Sliders, 
@@ -20,7 +20,7 @@ import {
 
 export const VideoEnhancementPage: React.FC = () => {
   const { cameras } = useSurveillance();
-  const [selectedCamId, setSelectedCamId] = useState('CAM-001'); // CAM-001 is the only ACTIVE camera (local laptop webcam)
+  const [selectedCamId, setSelectedCamId] = useState('CAM-001');
 
   // Enhancement sliders
   const [brightness, setBrightness] = useState(125);
@@ -106,6 +106,22 @@ export const VideoEnhancementPage: React.FC = () => {
   };
 
   const selectedCam = cameras.find(c => c.id === selectedCamId) || cameras[0];
+  const selectedStatus = selectedCam?.status || 'unavailable';
+  const selectedResolution = selectedCam?.resolution || 'N/A';
+
+  useEffect(() => {
+    if (cameras.length && !cameras.some(c => c.id === selectedCamId)) {
+      setSelectedCamId(cameras[0].id);
+    }
+  }, [cameras, selectedCamId]);
+
+  const streamUrl = selectedCamId === 'CAM-001'
+    ? '/api/camera/video_feed'
+    : `/api/cameras/${encodeURIComponent(selectedCamId)}/stream`;
+  const sourceImageRef = useRef<HTMLImageElement>(null);
+  const enhancedCanvasRef = useRef<HTMLCanvasElement>(null);
+  const animationFrameRef = useRef<number | null>(null);
+  const [streamAttempt, setStreamAttempt] = useState(0);
 
   // Derive CSS filter string for enhanced feed
   const getEnhancedFilter = () => {
@@ -117,6 +133,37 @@ export const VideoEnhancementPage: React.FC = () => {
     }
     return `brightness(${brightness}%) contrast(${contrast}%) saturate(120%)`;
   };
+
+  // Keep exactly one MJPEG consumer. The enhanced pane mirrors the decoded
+  // source frame onto a canvas, which avoids a second long-lived stream that
+  // could freeze after a route change.
+  useEffect(() => {
+    let cancelled = false;
+    const paint = () => {
+      const image = sourceImageRef.current;
+      const canvas = enhancedCanvasRef.current;
+      if (!cancelled && image && canvas && image.naturalWidth && image.naturalHeight) {
+        if (canvas.width !== image.naturalWidth || canvas.height !== image.naturalHeight) {
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+        }
+        const context = canvas.getContext('2d');
+        if (context) {
+          context.filter = getEnhancedFilter();
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          context.filter = 'none';
+        }
+      }
+      if (!cancelled) animationFrameRef.current = requestAnimationFrame(paint);
+    };
+    animationFrameRef.current = requestAnimationFrame(paint);
+    return () => {
+      cancelled = true;
+      if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current);
+    };
+  }, [brightness, contrast, activePreset, selectedCamId]);
+
+  const activeStreamUrl = `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}view=enhancement&attempt=${streamAttempt}`;
 
   return (
     <div className="space-y-4 font-sans select-none">
@@ -136,12 +183,12 @@ export const VideoEnhancementPage: React.FC = () => {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Preprocessing layer removes environmental noise, haze, rain, and darkness to elevate AI detection confidence from 48% to 85%â†’ 94.6%.
+              Preview local visual enhancement settings against the current camera frame. Detection results continue to come from the backend AI pipeline.
             </p>
           </div>
         </div>
 
-        {/* Camera Selector  -  only active cameras */}
+        {/* Camera Selector: show every configured camera so offline/no-signal devices remain manageable. */}
         <div className="flex items-center gap-2">
           <span className="text-slate-400">FEED SOURCE:</span>
           <select
@@ -149,12 +196,10 @@ export const VideoEnhancementPage: React.FC = () => {
             onChange={e => setSelectedCamId(e.target.value)}
             className="glass-inset rounded px-3 py-1.5 text-cyan-400 font-bold text-xs focus:outline-none focus:border-cyan-400"
           >
-            {cameras.filter(c => c.status === 'ONLINE').map(c => (
+            {cameras.map(c => (
               <option key={c.id} value={c.id}>{c.id}  -  {c.name} ({c.status})</option>
             ))}
-            {cameras.filter(c => c.status === 'ONLINE').length === 0 && (
-              <option value="CAM-001">CAM-001  -  Local Webcam (Loading...)</option>
-            )}
+            {!cameras.length && <option value="CAM-001">CAM-001 - Local Webcam (connecting)</option>}
           </select>
         </div>
       </div>
@@ -210,7 +255,7 @@ export const VideoEnhancementPage: React.FC = () => {
           <div className="flex items-center justify-between px-3 py-2 bg-[#060C14] border-b border-[rgba(255,255,255,0.07)] text-xs">
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="font-bold text-slate-300">ORIGINAL CAMERA FEED (CAM-001)</span>
+              <span className="font-bold text-slate-300">ORIGINAL CAMERA FEED ({selectedCamId})</span>
             </div>
             <span className="text-[10px] text-slate-400 glass-inset px-2 py-0.5 rounded">
               UNPROCESSED  ·  LOCAL WEBCAM
@@ -218,29 +263,30 @@ export const VideoEnhancementPage: React.FC = () => {
           </div>
 
           <div className="relative aspect-video bg-black overflow-hidden flex items-center justify-center">
-            {selectedCamId === 'CAM-001' ? (
+            {selectedCam ? (
               <img
-                src="/api/camera/video_feed"
+                ref={sourceImageRef}
+                src={activeStreamUrl}
                 alt="Original camera feed"
                 className="absolute inset-0 w-full h-full object-cover"
-                onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
+                onError={() => window.setTimeout(() => setStreamAttempt(a => a + 1), 1_000)}
               />
             ) : (
               <div className="text-slate-500 font-mono text-xs text-center p-4">
-                <div>Camera {selectedCamId} is OFFLINE</div>
-                <div className="text-[10px] mt-1">Only CAM-001 (local webcam) has a real video source.</div>
+                <div>Camera {selectedCamId} is {selectedStatus}</div>
+                <div className="text-[10px] mt-1">The configured source will reconnect automatically when reachable.</div>
               </div>
             )}
             {/* Raw Watermark */}
             <div className="absolute top-3 left-3 bg-black/70 px-2 py-1 rounded text-[10px] text-slate-400 border border-slate-700 z-10">
-              RAW SENSOR STREAM  ·  CAM-001  ·  1280—720
+              RAW SENSOR STREAM  ·  {selectedCamId}  ·  {selectedResolution}
             </div>
           </div>
 
           <div className="p-3 bg-[#060C14] border-t border-[rgba(255,255,255,0.07)] text-[11px] text-slate-400 flex justify-between">
-            <span>Source: Local Laptop Webcam</span>
-            <span>Device: OpenCV VideoCapture(0)</span>
-            <span className="text-cyan-400 font-semibold">YOLO + ByteTrack Active</span>
+            <span>Source: {selectedCam?.name || selectedCamId}</span>
+            <span>Stream: {selectedCam?.streamType || 'unknown'}</span>
+            <span className="text-cyan-400 font-semibold">{selectedCam?.aiProcessing ? 'AI processing enabled' : 'AI processing disabled'}</span>
           </div>
         </div>
 
@@ -257,18 +303,12 @@ export const VideoEnhancementPage: React.FC = () => {
           </div>
 
           <div className="relative aspect-video bg-black overflow-hidden flex items-center justify-center">
-            {selectedCamId === 'CAM-001' ? (
-              <img
-                src="/api/camera/video_feed"
-                alt="Enhanced camera feed"
-                className="absolute inset-0 w-full h-full object-cover transition-all duration-200"
-                style={{ filter: getEnhancedFilter() }}
-                onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-              />
+            {selectedCam ? (
+              <canvas ref={enhancedCanvasRef} aria-label="Enhanced camera feed" className="absolute inset-0 w-full h-full object-cover" />
             ) : (
               <div className="text-slate-500 font-mono text-xs text-center p-4">
-                <div>Camera {selectedCamId} is OFFLINE</div>
-                <div className="text-[10px] mt-1">Select CAM-001 to see the live feed with enhancement applied.</div>
+                <div>Camera {selectedCamId} is {selectedStatus}</div>
+                <div className="text-[10px] mt-1">Live enhancement will appear when the source provides frames.</div>
               </div>
             )}
             {/* Virtual Border Line */}
@@ -280,12 +320,12 @@ export const VideoEnhancementPage: React.FC = () => {
             </div>
             {/* Enhanced Watermark */}
             <div className="absolute top-3 left-3 bg-cyan-950/90 px-2 py-1 rounded text-[10px] text-cyan-300 border border-cyan-500/40 z-10">
-              {activePreset !== 'None' ? `${activePreset.toUpperCase()} FILTER  ·  LATENCY +4ms` : 'NO FILTER ACTIVE'}
+              {activePreset !== 'None' ? `${activePreset.toUpperCase()} FILTER PREVIEW` : 'NO FILTER ACTIVE'}
             </div>
           </div>
 
           <div className="p-3 bg-[#060C14] border-t border-[rgba(255,255,255,0.07)] text-[11px] text-slate-400 flex justify-between">
-            <span className="text-emerald-400 font-semibold">CSS GPU-accelerated filter pipeline</span>
+            <span className="text-emerald-400 font-semibold">Client-side filter preview</span>
             <span className="text-cyan-400 font-semibold">Brightness: {brightness}%  ·  Contrast: {contrast}%</span>
             <span className="text-emerald-400 font-semibold">Sharpness: {sharpness}%</span>
           </div>
@@ -299,7 +339,7 @@ export const VideoEnhancementPage: React.FC = () => {
             <Sliders className="w-4 h-4 text-cyan-400" />
             <span className="uppercase tracking-wider">Fine-Tuning Optical Controls</span>
           </div>
-          <span className="text-[11px] text-slate-400">GPU-ACCELERATED SHADER CONVOLUTION</span>
+          <span className="text-[11px] text-slate-400">LIVE PREVIEW CONTROLS</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -422,7 +462,7 @@ export const VideoEnhancementPage: React.FC = () => {
               <span className="text-emerald-400 font-bold">ONLINE</span>
             </div>
             <div className="text-[10px] text-slate-400">
-              CUDA Tensor Cores: 94% Active  ·  Zero Frame Drops
+              Status: {selectedStatus === 'ONLINE' ? 'LIVE STREAM AVAILABLE' : 'WAITING FOR CAMERA SIGNAL'}
             </div>
           </div>
         </div>

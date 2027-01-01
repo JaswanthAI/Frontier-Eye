@@ -23,6 +23,8 @@ export const BorderCrossingPopup: React.FC = () => {
     snapshotUrl,
   } = activeCrossingThreat;
 
+  const isFaceMatch = direction.startsWith('FACE MATCH:');
+
   const handleInvestigate = () => {
     dismissCrossingThreat();
     setCurrentPage('alerts');
@@ -44,15 +46,16 @@ export const BorderCrossingPopup: React.FC = () => {
           </div>
           <div>
             <div className="text-xs font-mono font-bold tracking-wider text-red-400 uppercase">
-              BORDER CROSSING DETECTED
+              {isFaceMatch ? 'PERSON OF INTEREST MATCH' : 'BORDER CROSSING DETECTED'}
             </div>
             <div className="text-[11px] text-slate-400">
-              Perimeter Breach Telemetry Alert
+              {isFaceMatch ? 'Registered-person recognition alert' : 'Perimeter Breach Telemetry Alert'}
             </div>
           </div>
         </div>
 
         <button
+          id="dismiss-crossing-popup"
           onClick={dismissCrossingThreat}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-colors"
           title="Dismiss Alert"
@@ -72,7 +75,7 @@ export const BorderCrossingPopup: React.FC = () => {
           <span className="font-semibold text-amber-400">#{trackingId}</span>
         </div>
         <div className="col-span-2">
-          <span className="text-slate-400">Direction:</span>{' '}
+          <span className="text-slate-400">{isFaceMatch ? 'Match:' : 'Direction:'}</span>{' '}
           <span className="font-bold text-red-400">{direction}</span>
         </div>
         <div>

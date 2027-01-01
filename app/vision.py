@@ -28,6 +28,7 @@ import numpy as np
 from .config import settings
 from .border_tracker import get_tracker, persist_threat_event
 from .anpr import anpr_pipeline
+from .workers import ocr_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +73,10 @@ DAWN_PATHS = [
     os.path.join(_ROOT, "frontier_dawn_best.pt"),
 ]
 PRETRAINED_PATHS = [
-    os.path.join(_ROOT, "models", "yolov8n.pt"),
-    os.path.join(_ROOT, "yolov8n.pt"),
-    os.path.join(_ROOT, "weights", "yolov8n.pt"),
-    r"yolov8n.pt",
+    os.path.join(_ROOT, "models", "yolo11s.pt"),
+    os.path.join(_ROOT, "yolo11s.pt"),
+    os.path.join(_ROOT, "weights", "yolo11s.pt"),
+    r"yolo11s.pt",
 ]
 
 
@@ -84,7 +85,10 @@ class VisionWorker:
 
     def __init__(self) -> None:
         self._task: asyncio.Task | None = None
-        self._stream_source: str = "webcam"  # "webcam" | "patrol" | "url"
+        # On Windows, getUserMedia is the authoritative CAM-001 path. Starting
+        # DirectShow first can reserve the physical device and return stale or
+        # black frames just as the browser bridge tries to acquire it.
+        self._stream_source: str = "browser_waiting"  # webcam | browser | patrol | rtsp
         self._custom_url: str = ""
         self._patrol_start_time: float = time.monotonic()
         self._last_detection_log_time: float = 0.0
@@ -92,7 +96,9 @@ class VisionWorker:
         self._stop = asyncio.Event()
 
         # Camera configuration
-        self._flip_horizontal: bool = True
+        # Browser frames are already displayed in their physical orientation.
+        # Mirror mode remains available through the existing camera control.
+        self._flip_horizontal: bool = False
         self._active_device_index: int = settings.effective_camera_index
         self._camera_available = False
         self._last_error: str | None = None
@@ -117,7 +123,9 @@ class VisionWorker:
         self._track_last_seen: dict[int, float] = {}
 
         # Model state & AUTO configuration
-        self._active_model_tag: str = "FRONTIER EYE [YOLOv8n]"  # actual model tag for HUD
+        configured_model = settings.yolo_model_path or settings.yolo_model
+        self._pretrained_tag = f"FRONTIER EYE [{os.path.splitext(os.path.basename(configured_model))[0].upper()}]"
+        self._active_model_tag: str = self._pretrained_tag  # actual model tag for HUD
         # PRETRAINED = YOLOv8n COCO-pretrained (reliable for ground-level webcam)
         # VISDRONE   = Frontier Eye VisDrone fine-tuned (aerial/drone surveillance)
         # DAWN       = Frontier Eye DAWN fine-tuned (adverse weather + traffic)
@@ -134,6 +142,8 @@ class VisionWorker:
         self._dawn_model = None
         self._pretrained_model = None
         self._model_error: str | None = None
+        self._specialist_loading: set[str] = set()
+        self._specialist_lock = threading.Lock()
 
         # ANPR state
         self._tracked_plates: dict[int, dict[str, Any]] = {}
@@ -171,14 +181,29 @@ class VisionWorker:
         self._last_db_write: float = 0.0
 
         # Face analysis (InsightFace / ArcFace buffalo_l)
-        self._face_app = None  # Loaded lazily in _load_models
+        self._face_app = None  # Loaded once in background.
+        self._face_lock = threading.Lock()
+        self._face_error = None
+        self._face_loading = False
+        self._face_ready = threading.Event()
+        self._models_started = False
+        self._camera_reconnect = threading.Event()
+        self._last_frame_time = 0.0
+        self._black_frame_since: float | None = None
+        self._browser_session_id: str | None = None
+        self._browser_camera_id: str | None = None
+        self._browser_frame_sequence: int = -1
+        self._browser_captured_at: float | None = None
+        self._browser_received_at: float | None = None
+        self._browser_session_lock = threading.Lock()
+        self.ai_processing = True
 
     # -----------------------------------------------------------------------
     # Public Properties
     # -----------------------------------------------------------------------
     @property
     def camera_available(self) -> bool:
-        return self._camera_available
+        return self._camera_available and time.monotonic() - self._last_frame_time < settings.camera_stale_seconds
 
     @property
     def active_device_index(self) -> int:
@@ -246,6 +271,13 @@ class VisionWorker:
                 if val == "AUTO":
                     self._candidate_auto_frame_count = 0
                     self._last_auto_switch_time = time.monotonic()
+                elif val == "VISDRONE":
+                    self._request_specialist_model("visdrone")
+                elif val == "DAWN":
+                    self._request_specialist_model("dawn")
+                elif val == "BOTH":
+                    self._request_specialist_model("visdrone")
+                    self._request_specialist_model("dawn")
 
     @property
     def person_count(self) -> int:
@@ -332,12 +364,16 @@ class VisionWorker:
 
         return {
             "camera_id": "CAM-001",
-            "source": "Local Laptop Camera (cv2.VideoCapture(0))" if self._stream_source == "webcam" else "Border Patrol Simulation Feed",
+            "source": ("Local Laptop Camera (browser bridge)" if self._stream_source == "browser" else ("Awaiting browser camera bridge" if self._stream_source == "browser_waiting" else ("Local Laptop Camera (cv2.VideoCapture(0))" if self._stream_source == "webcam" else ("Configured RTSP camera" if self._stream_source == "rtsp" else "Patrol simulation")))),
             "stream_source": self._stream_source,
             "is_shutter_closed": self._is_shutter_closed,
             "status": "ONLINE" if self._camera_available else "NO SIGNAL",
             "resolution": f"{self._frame_w}x{self._frame_h}",
             "fps": 30 if self._camera_available else 0,
+            "frame_sequence": self._raw_frame_seq,
+            "browser_session_active": self._browser_session_id is not None,
+            "browser_frame_sequence": self._browser_frame_sequence if self._browser_session_id else None,
+            "last_frame_age_ms": round(max(0.0, time.monotonic() - self._last_frame_time) * 1000, 1) if self._last_frame_time else None,
             "inference_fps": round(inf_fps, 1),
             "inference_ms": round(lat, 1),
             "device": "CUDA GPU" if has_cuda else "CPU",
@@ -358,6 +394,18 @@ class VisionWorker:
             "tracking_debug": self._tracking_debug,
             "anpr_status": "ACTIVE" if anpr_pipeline.is_available else "ERROR",
             "anpr_stats": anpr_pipeline.stats,
+            "active_plates": [
+                {
+                    "track_id": tid,
+                    "plate_text": p.get("plate_text"),
+                    "confidence": p.get("ocr_confidence", 0.0),
+                    "status": p.get("status", "NOT READABLE"),
+                    "state_name": p.get("state_name", "Unknown"),
+                    "is_valid_indian_format": p.get("is_valid_indian_format", False),
+                }
+                for tid, p in self._tracked_plates.items()
+                if p.get("plate_text") and p.get("plate_text") != "NOT READABLE"
+            ],
             "persons_detected": p_cnt,
             "vehicles_detected": v_cnt,
             "border_boundary_pct": self._border_boundary_pct,
@@ -436,8 +484,11 @@ class VisionWorker:
     # Stream Loop (30 FPS)
     # -----------------------------------------------------------------------
     async def _run(self) -> None:
+        await asyncio.to_thread(self._start_capture)
+        await asyncio.to_thread(self._render_loop)
+
+    def _render_loop(self) -> None:
         try:
-            await asyncio.to_thread(self._start_capture)
             frame_interval = 1.0 / max(10, min(60, settings.camera_fps))
             jpeg_quality = max(30, min(100, settings.jpeg_quality))
 
@@ -619,7 +670,7 @@ class VisionWorker:
 
                 elapsed = time.monotonic() - t0
                 sleep_time = max(0.005, frame_interval - elapsed)
-                await asyncio.sleep(sleep_time)
+                time.sleep(sleep_time)
 
         except asyncio.CancelledError:
             raise
@@ -629,22 +680,118 @@ class VisionWorker:
         finally:
             self._capture_running.clear()
             self._inference_running.clear()
-            await asyncio.to_thread(self._release)
+            self._release()
 
     # -----------------------------------------------------------------------
     # Capture Thread
     # -----------------------------------------------------------------------
     def _start_capture(self) -> None:
-        self._open_camera()
-        if self._camera_available:
-            self._capture_running.set()
-            self._capture_thread = threading.Thread(
-                target=self._capture_loop, name="cam-capture", daemon=True
-            )
-            self._capture_thread.start()
-            logger.info("Camera capture thread started on device index %d.", self._active_device_index)
+        self._capture_running.set()
+        self._capture_thread = threading.Thread(target=self._capture_loop, name="cam-capture", daemon=True)
+        self._capture_thread.start()
 
+    def _ensure_models_started(self) -> None:
+        """Load AI only after a real frame exists, keeping API startup responsive."""
+        if not settings.enable_vision or self._models_started:
+            return
+        self._models_started = True
         threading.Thread(target=self._load_models, name="cam-models", daemon=True).start()
+
+    def start_browser_session(self, session_id: str, camera_id: str = "CAM-001") -> None:
+        """Make one browser acquisition authoritative and invalidate previous frames."""
+        session_id = session_id.strip()
+        if camera_id != "CAM-001":
+            raise ValueError("Browser camera_id must be CAM-001")
+        if not session_id or len(session_id) > 128:
+            raise ValueError("Invalid browser camera session")
+        with self._browser_session_lock:
+            if session_id == self._browser_session_id:
+                return
+            # A second tab/profile must never evict a live producer.  The
+            # original owner will either stop cleanly during remount or expire
+            # through the frame watchdog, after which acquisition is allowed.
+            if (
+                self._browser_session_id is not None
+                and self._browser_received_at is not None
+                and time.monotonic() - self._browser_received_at < 8.0
+            ):
+                logger.warning(
+                    "[Vision] browser session rejected camera=%s candidate=%s active=%s reason=active lease",
+                    camera_id, session_id[:8], self._browser_session_id[:8],
+                )
+                raise RuntimeError("CAM-001 is owned by an active browser camera session")
+            replaced = self._browser_session_id
+            logger.info("[Vision] browser session start camera=%s session=%s replaced=%s", camera_id, session_id[:8], (replaced or "-")[:8])
+            self._browser_session_id = session_id
+            self._browser_camera_id = camera_id
+            self._browser_frame_sequence = -1
+            self._browser_captured_at = None
+            self._browser_received_at = None
+            self._stream_source = "browser_waiting"
+            self._camera_available = False
+            self._last_error = "Awaiting fresh browser camera frame"
+            if self._capture is not None:
+                try:
+                    self._capture.release()
+                except Exception:
+                    pass
+                self._capture = None
+            with self._frame_lock:
+                self._latest_raw_frame = None
+            with self._stream_lock:
+                self._jpeg = None
+
+    def stop_browser_session(self, session_id: str, camera_id: str = "CAM-001") -> None:
+        with self._browser_session_lock:
+            if camera_id != "CAM-001" or session_id != self._browser_session_id:
+                return
+            logger.info("[Vision] browser session stop camera=%s session=%s", camera_id, session_id[:8])
+            self._browser_session_id = None
+            self._browser_camera_id = None
+            self._browser_frame_sequence = -1
+            self._browser_captured_at = None
+            self._browser_received_at = None
+            self._stream_source = "browser_waiting"
+            self._camera_available = False
+            self._last_error = "Browser camera session ended"
+            with self._frame_lock:
+                self._latest_raw_frame = None
+            with self._stream_lock:
+                self._jpeg = None
+
+    def ingest_browser_frame(self, frame: np.ndarray, session_id: str, sequence: int, captured_at: float | None = None, camera_id: str = "CAM-001") -> None:
+        """Accept only ordered frames from the authoritative browser MediaStream."""
+        with self._browser_session_lock:
+            if camera_id != "CAM-001" or camera_id != self._browser_camera_id:
+                raise RuntimeError("browser camera_id is not the active CAM-001 source")
+            if session_id != self._browser_session_id:
+                raise RuntimeError("browser session does not own CAM-001")
+            if sequence <= self._browser_frame_sequence:
+                raise RuntimeError(f"browser frame sequence must be > {self._browser_frame_sequence}, received {sequence}")
+            if captured_at is None or not np.isfinite(captured_at) or abs(time.time() - captured_at) > 120:
+                raise ValueError("browser frame captured_at is invalid or stale")
+            if frame is None or frame.size == 0 or frame.ndim != 3:
+                raise ValueError("Invalid browser camera frame")
+            h, w = frame.shape[:2]
+            if h < 120 or w < 160 or h > 2160 or w > 3840:
+                raise ValueError("Browser camera frame dimensions are unsupported")
+            if float(frame[::16, ::16].mean()) < AUTO_BLACK_THRESHOLD:
+                self._camera_available = False
+                self._last_error = "Browser camera produced a black frame"
+                raise ValueError("Browser camera frame is black")
+            self._stream_source = "browser"
+            self._browser_frame_sequence = sequence
+            self._browser_captured_at = captured_at
+            self._browser_received_at = time.monotonic()
+            with self._frame_lock:
+                self._latest_raw_frame = frame
+                self._raw_frame_seq += 1
+            self._frame_h, self._frame_w = h, w
+            self._last_frame_time = self._browser_received_at
+            self._camera_available = True
+            self._last_error = None
+        logger.debug("[Vision] browser frame accepted camera=%s session=%s sequence=%s", camera_id, session_id[:8], sequence)
+        self._ensure_models_started()
 
     def _open_camera(self) -> None:
         if self._capture is not None:
@@ -656,19 +803,20 @@ class VisionWorker:
             time.sleep(0.2)
 
         # Camera 1 = Local laptop camera using DirectShow
-        logger.info("[Vision] Opening Camera 0 with DirectShow: cv2.VideoCapture(0, cv2.CAP_DSHOW)...")
-        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        logger.info("[Vision] Opening local camera %s (DirectShow → Media Foundation → automatic backend)...", settings.effective_camera_index)
+        from .camera_sources import open_capture
+        cap = open_capture(str(settings.effective_camera_index))
         if not cap.isOpened():
-            logger.error("[Vision] cv2.VideoCapture(0, cv2.CAP_DSHOW) failed to open!")
+            logger.error("[Vision] Local camera %s failed on all available OpenCV backends", settings.effective_camera_index)
             self._camera_available = False
-            self._last_error = "Failed to open Camera 0 with DirectShow"
+            self._last_error = "No signal: local camera could not be opened by DirectShow, Media Foundation, or automatic backend"
             return
 
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         # Prefer 1280x720 30FPS for crisp visual quality via DirectShow
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings.camera_width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.camera_height)
+        cap.set(cv2.CAP_PROP_FPS, settings.camera_fps)
 
         # Verify initial frame
         ok, test_frame = cap.read()
@@ -684,7 +832,7 @@ class VisionWorker:
             return
 
         self._capture = cap
-        self._active_device_index = 0
+        self._active_device_index = settings.effective_camera_index
         self._camera_available = True
         self._last_error = None
         self._frame_h, self._frame_w = test_frame.shape[:2]
@@ -737,21 +885,54 @@ class VisionWorker:
     def _capture_loop(self) -> None:
         consecutive_drops = 0
         while self._capture_running.is_set():
-            if self._capture is None or not self._capture.isOpened():
-                time.sleep(0.2)
-                continue
-
+            if self._camera_reconnect.is_set():
+                self._camera_reconnect.clear()
+                self._open_camera()
             if self._stream_source == "patrol":
                 frame = self._generate_patrol_frame()
                 ok = True
                 time.sleep(0.033)
+            elif self._stream_source == "browser_waiting":
+                # DirectShow can claim a device while returning only black frames.
+                # Wait for the browser bridge rather than immediately reopening and
+                # preventing getUserMedia from acquiring the physical device.
+                self._camera_available = False
+                time.sleep(0.05)
+                continue
+            elif self._stream_source == "browser":
+                if time.monotonic() - self._last_frame_time > settings.camera_stale_seconds:
+                    self._camera_available = False
+                    self._last_error = "Browser camera bridge stopped receiving frames"
+                time.sleep(0.05)
+                continue
+            elif self._stream_source == "rtsp":
+                from .stream_manager import stream_manager
+                cid = getattr(self, "_rtsp_camera_id", "CAM-013")
+                curl = getattr(self, "_rtsp_url", "")
+                frame = stream_manager.get_raw_frame(cid, curl)
+                if frame is not None:
+                    ok = True
+                else:
+                    self._camera_available = False
+                    self._latest_raw_frame = None
+                    time.sleep(0.033)
+                    continue
             else:
+                if self._capture is None or not self._capture.isOpened():
+                    self._open_camera()
+                    if self._capture is None:
+                        # Browser bridge remains available immediately; avoid hammering
+                        # unavailable Windows camera drivers and starving API requests.
+                        self._camera_reconnect.wait(timeout=10.0)
+                        self._camera_reconnect.clear()
+                    continue
                 ok, frame = self._capture.read()
 
             if not ok or frame is None:
                 consecutive_drops += 1
                 if consecutive_drops > 45:
                     self._camera_available = False
+                    self._latest_raw_frame = None
                     self._last_error = "Webcam frame dropped continuously. Re-initializing..."
                     time.sleep(0.5)
                     self._open_camera()
@@ -760,8 +941,32 @@ class VisionWorker:
                 continue
 
             consecutive_drops = 0
+            now = time.monotonic()
+            if self._stream_source == "webcam":
+                # A valid native capture must contain usable light information.
+                # Sustained all-black frames are a driver/device ownership failure,
+                # not a live camera. Release it so the browser bridge can recover.
+                dark = float(frame[::16, ::16].mean()) < AUTO_BLACK_THRESHOLD
+                if dark:
+                    self._black_frame_since = self._black_frame_since or now
+                    if now - self._black_frame_since >= settings.camera_stale_seconds:
+                        logger.warning("[Vision] Local OpenCV camera produced black frames for %.1fs; handing CAM-001 to browser bridge", now - self._black_frame_since)
+                        self._camera_available = False
+                        self._last_error = "Native camera returned sustained black frames; awaiting browser camera bridge"
+                        try:
+                            self._capture.release()
+                        except Exception:
+                            pass
+                        self._capture = None
+                        self._stream_source = "browser_waiting"
+                        self._black_frame_since = None
+                        continue
+                else:
+                    self._black_frame_since = None
             self._camera_available = True
+            self._last_frame_time = now
             self._last_error = None
+            self._ensure_models_started()
 
             if self._flip_horizontal:
                 frame = cv2.flip(frame, 1)
@@ -775,90 +980,70 @@ class VisionWorker:
     # -----------------------------------------------------------------------
     # ML Model Loader
     # -----------------------------------------------------------------------
-    def _load_models(self) -> None:
-        device = "cpu"
+    def _load_detector(self, paths: list[str], attribute: str, label: str, device: str) -> bool:
+        """Load one detector once; specialist weights never hold up first video."""
+        if getattr(self, attribute) is not None:
+            return True
+        from .model_registry import SharedDetector as YOLO
+        for path in paths:
+            if not os.path.exists(path):
+                continue
+            try:
+                detector = YOLO(path)
+                if device == "cuda":
+                    detector.to("cuda")
+                setattr(self, attribute, detector)
+                logger.info("[Vision] %s model loaded: %s", label, path)
+                return True
+            except Exception as exc:
+                logger.warning("[Vision] Failed to load %s model at %s: %s", label, path, exc)
+        return False
+
+    def _device(self) -> str:
         try:
             import torch
-            if torch.cuda.is_available():
-                device = "cuda"
-                logger.info("[Vision] CUDA GPU available - using device 'cuda'.")
+            if settings.use_gpu and torch.cuda.is_available():
+                return "cuda"
         except Exception:
             pass
+        return "cpu"
 
-        from ultralytics import YOLO
+    def _request_specialist_model(self, kind: str) -> None:
+        """Queue a requested specialist model without duplicating its load."""
+        attribute = "_visdrone_model" if kind == "visdrone" else "_dawn_model"
+        if getattr(self, attribute) is not None:
+            return
+        with self._specialist_lock:
+            if kind in self._specialist_loading:
+                return
+            self._specialist_loading.add(kind)
+        def load() -> None:
+            try:
+                paths = VISDRONE_PATHS if kind == "visdrone" else DAWN_PATHS
+                self._load_detector(paths, attribute, kind.upper(), self._device())
+            finally:
+                with self._specialist_lock:
+                    self._specialist_loading.discard(kind)
+        threading.Thread(target=load, name=f"{kind}-model", daemon=True).start()
 
-        # 1. Load VisDrone Model
-        vis_loaded = False
-        for p in VISDRONE_PATHS:
-            if os.path.exists(p):
-                try:
-                    self._visdrone_model = YOLO(p)
-                    if device == "cuda":
-                        try:
-                            self._visdrone_model.to("cuda")
-                        except Exception:
-                            pass
-                    logger.info("[Vision] VisDrone model loaded successfully: %s", p)
-                    vis_loaded = True
-                    break
-                except Exception as exc:
-                    logger.warning("[Vision] Failed to load VisDrone at %s: %s", p, exc)
-
-        # 2. Load DAWN Model
-        dawn_loaded = False
-        for p in DAWN_PATHS:
-            if os.path.exists(p):
-                try:
-                    self._dawn_model = YOLO(p)
-                    if device == "cuda":
-                        try:
-                            self._dawn_model.to("cuda")
-                        except Exception:
-                            pass
-                    logger.info("[Vision] DAWN model loaded successfully: %s", p)
-                    dawn_loaded = True
-                    break
-                except Exception as exc:
-                    logger.warning("[Vision] Failed to load DAWN at %s: %s", p, exc)
-
-        # 3. Load Pretrained YOLOv8n (COCO) - most reliable for local laptop webcam
-        pre_loaded = False
-        for p_path in PRETRAINED_PATHS:
-            if os.path.exists(p_path):
-                try:
-                    self._pretrained_model = YOLO(p_path)
-                    if device == "cuda":
-                        try:
-                            self._pretrained_model.to("cuda")
-                        except Exception:
-                            pass
-                    logger.info("[Vision] Pretrained YOLOv8n loaded: %s", p_path)
-                    pre_loaded = True
-                    break
-                except Exception as exc:
-                    logger.warning("[Vision] Failed to load pretrained at %s: %s", p_path, exc)
-
-        if not vis_loaded and not dawn_loaded and not pre_loaded:
-            self._model_error = "No YOLO model weights could be loaded."
+    def _load_models(self) -> None:
+        """Bring up the primary YOLO path first; optional AI stays demand-loaded."""
+        device = self._device()
+        if device == "cuda":
+            logger.info("[Vision] CUDA GPU available - using device 'cuda'.")
+        configured = settings.yolo_model_path or settings.yolo_model
+        paths = [configured, os.path.join(_ROOT, "models", configured)] + PRETRAINED_PATHS
+        loaded = self._load_detector(paths, "_pretrained_model", f"Pretrained {self._pretrained_tag}", device)
+        if not loaded:
+            self._model_error = "No primary YOLO model weights could be loaded."
             logger.error("[Vision] %s", self._model_error)
             return
-
-        logger.info("[Vision] Model load summary: visdrone=%s, dawn=%s, pretrained=%s",
-                    vis_loaded, dawn_loaded, pre_loaded)
-
-        # Pre-warm ANPR Reader in background
-        threading.Thread(target=anpr_pipeline._get_reader, name="anpr-prewarm", daemon=True).start()
-
-        # Load InsightFace / ArcFace buffalo_l (lazy, non-blocking)
-        threading.Thread(target=self._load_face_model, name="face-model", daemon=True).start()
-
-        # Start Inference Pipeline Thread
+        if self._stop.is_set():
+            return
         self._inference_running.set()
-        self._inference_thread = threading.Thread(
-            target=self._inference_loop, name="cam-inference", daemon=True
-        )
+        self._inference_thread = threading.Thread(target=self._inference_loop, name="cam-inference", daemon=True)
         self._inference_thread.start()
-        logger.info("[Vision] Inference pipeline thread active.")
+        logger.info("[Vision] Primary inference pipeline active; ANPR, ArcFace and specialist models load on demand.")
 
     # -----------------------------------------------------------------------
     # Face Model Loader (InsightFace / ArcFace buffalo_l)
@@ -868,14 +1053,42 @@ class VisionWorker:
         try:
             from insightface.app import FaceAnalysis
             from .config import settings as _settings
-            providers = ["CPUExecutionProvider"]  # safe with YOLO on CUDA
-            fa = FaceAnalysis(name=_settings.face_model, providers=providers)
-            fa.prepare(ctx_id=-1, det_size=(320, 320))
+            import onnxruntime as ort
+            providers = ["CPUExecutionProvider"]
+            if settings.use_gpu and "CUDAExecutionProvider" in ort.get_available_providers():
+                providers.insert(0, "CUDAExecutionProvider")
+            else:
+                logger.warning("ArcFace uses CPU: CUDAExecutionProvider is not installed/available")
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 2
+            options.inter_op_num_threads = 1
+            fa = FaceAnalysis(name=_settings.face_model, providers=providers,
+                              allowed_modules=["detection", "recognition"], sess_options=options)
+            fa.prepare(ctx_id=0 if providers[0] == "CUDAExecutionProvider" else -1, det_size=(640, 640))
             self._face_app = fa
+            self._face_error = None
             logger.info("[Vision] InsightFace ArcFace %s loaded successfully.", _settings.face_model)
         except Exception as exc:
             logger.warning("[Vision] InsightFace failed to load (face matching unavailable): %s", exc)
             self._face_app = None
+            self._face_error = str(exc)
+        finally:
+            self._face_loading = False
+            self._face_ready.set()
+
+    def ensure_face_model(self) -> bool:
+        """Initialize ArcFace for a face request without delaying camera inference."""
+        if self._face_app is not None:
+            return True
+        with self._face_lock:
+            if self._face_app is not None:
+                return True
+            if not self._face_loading:
+                self._face_loading = True
+                self._face_ready.clear()
+                threading.Thread(target=self._load_face_model, name="face-model", daemon=True).start()
+        self._face_ready.wait(timeout=30.0)
+        return self._face_app is not None
 
     # -----------------------------------------------------------------------
     # Inference Loop
@@ -889,7 +1102,7 @@ class VisionWorker:
                 raw_ref = self._latest_raw_frame
                 seq = self._raw_frame_seq
 
-            if raw_ref is None or seq == last_inferred_seq:
+            if not self.ai_processing or raw_ref is None or seq == last_inferred_seq or not self.camera_available:
                 time.sleep(0.005)
                 continue
 
@@ -959,7 +1172,7 @@ class VisionWorker:
             if mode == "PRETRAINED":
                 model = self._pretrained_model or self._visdrone_model
                 use_coco_mapping = (model is self._pretrained_model)
-                self._active_model_tag = "FRONTIER EYE [YOLOv8n]"
+                self._active_model_tag = self._pretrained_tag
             elif mode == "VISDRONE":
                 model = self._visdrone_model or self._dawn_model or self._pretrained_model
                 use_coco_mapping = (model is self._pretrained_model)
@@ -974,6 +1187,7 @@ class VisionWorker:
                 # LOW LIGHT (3.0 to 30.0) -> DAWN (only if low light persists)
                 target_model_name = "PRETRAINED" if self._brightness_ema >= AUTO_BRIGHTNESS_THRESHOLD else "DAWN"
                 if target_model_name == "DAWN" and self._dawn_model is None:
+                    self._request_specialist_model("dawn")
                     target_model_name = "PRETRAINED"
 
                 # Check hysteresis & cooldown before switching models
@@ -1009,13 +1223,15 @@ class VisionWorker:
                 else:
                     model = self._pretrained_model or self._visdrone_model
                     use_coco_mapping = (model is self._pretrained_model)
-                    self._active_model_tag = "AUTO [YOLOv8n]"
+                    self._active_model_tag = f"AUTO [{self._pretrained_tag.removeprefix('FRONTIER EYE [').removesuffix(']')}]"
             else:  # BOTH or fallback
                 model = self._pretrained_model or self._visdrone_model or self._dawn_model
                 use_coco_mapping = (model is self._pretrained_model)
-                self._active_model_tag = "FRONTIER EYE [YOLOv8n]"
+                self._active_model_tag = self._pretrained_tag
 
             detections: list[dict[str, Any]] = []
+            from .faces import schedule_observation
+            schedule_observation("CAM-001", frame, self._event_loop)
 
             if model is not None:
                 try:
@@ -1085,7 +1301,7 @@ class VisionWorker:
                                     self._track_trajectories[track_id] = deque(maxlen=30)
                                 self._track_trajectories[track_id].append((cx, cy))
 
-                                # Run ANPR for Vehicles
+                                # Run ANPR for Vehicles asynchronously
                                 if cat == "vehicle" and anpr_pipeline.is_available:
                                     last_chk = self._plate_last_checked.get(track_id, 0.0)
                                     # Process once or every 3 seconds if not confirmed
@@ -1095,17 +1311,22 @@ class VisionWorker:
                                         vx1, vy1 = max(0, vx1), max(0, vy1)
                                         vx2, vy2 = min(w, vx2), min(h, vy2)
                                         if (vx2 - vx1) > 40 and (vy2 - vy1) > 30:
-                                            vcrop = frame[vy1:vy2, vx1:vx2]
-                                            anpr_res = anpr_pipeline.process_vehicle_crop(vcrop, conf)
-                                            if anpr_res.get("plate_text") and anpr_res["plate_text"] != "NOT READABLE":
-                                                self._tracked_plates[track_id] = anpr_res
-                                                # Rate-limit DB persistence
-                                                plate_num = anpr_res["plate_text"]
-                                                if (now - self._last_anpr_db_save.get(plate_num, 0.0)) > 30.0:
-                                                    self._last_anpr_db_save[plate_num] = now
-                                                    if self._event_loop and self._event_loop.is_running():
-                                                        coro = self._persist_anpr_record(track_id, anpr_res, xyxy)
-                                                        self._event_loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+                                            vcrop = frame[vy1:vy2, vx1:vx2].copy()
+                                            def _async_anpr(crop=vcrop, tid=track_id, vconf=conf, box=xyxy):
+                                                try:
+                                                    anpr_res = anpr_pipeline.process_vehicle_crop(crop, vconf)
+                                                    if anpr_res.get("plate_text") and anpr_res["plate_text"] != "NOT READABLE":
+                                                        self._tracked_plates[tid] = anpr_res
+                                                        plate_num = anpr_res["plate_text"]
+                                                        t_now = time.monotonic()
+                                                        if (t_now - self._last_anpr_db_save.get(plate_num, 0.0)) > 30.0:
+                                                            self._last_anpr_db_save[plate_num] = t_now
+                                                            if self._event_loop and self._event_loop.is_running():
+                                                                coro = self._persist_anpr_record(tid, anpr_res, box)
+                                                                self._event_loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+                                                except Exception as exc:
+                                                    logger.warning("[Vision ANPR] Async execution failed: %s", exc)
+                                            ocr_jobs.submit(_async_anpr)
 
                 except Exception as exc:
                     logger.warning("[Vision] Tracking inference cycle failed: %s", exc)
@@ -1180,7 +1401,7 @@ class VisionWorker:
                     coro = self._persist_detections(detections, stamp)
                     self._event_loop.call_soon_threadsafe(asyncio.ensure_future, coro)
 
-            time.sleep(0.001)
+            time.sleep(max(0.001, 1 / settings.inference_fps - latency_ms / 1000))
 
     # -----------------------------------------------------------------------
     # DB Persistence
@@ -1208,7 +1429,7 @@ class VisionWorker:
                     session.add(event)
                 await session.commit()
         except Exception:
-            pass
+            logger.exception("Detection persistence failed")
 
     async def _persist_anpr_record(self, track_id: int, anpr_res: dict, bbox: list[int]) -> None:
         """Persist recognized vehicle plate to VehicleRecord database."""
@@ -1276,7 +1497,7 @@ class VisionWorker:
         except Exception as exc:
             logger.error("[ANPR] Failed to persist VehicleRecord: %s", exc)
 
-    def set_source(self, source: str, url: str = "") -> dict:
+    def set_source(self, source: str, url: str = "", camera_id: str = "") -> dict:
         source = source.lower().strip()
         if source in ("patrol", "simulation", "test"):
             self._stream_source = "patrol"
@@ -1284,15 +1505,39 @@ class VisionWorker:
             self._last_error = None
             self._patrol_start_time = time.monotonic()
             logger.info("[Vision] Switched camera stream source to: PATROL SIMULATION")
+        elif source in ("rtsp", "remote", "phone"):
+            clean_url = url.strip()
+            if not clean_url:
+                logger.warning("[Vision] RTSP stream source requested with empty URL — preserving current source (%s) to prevent blank feed.", self._stream_source)
+                return {
+                    "source": self._stream_source,
+                    "available": self._camera_available,
+                    "camera_id": getattr(self, "_rtsp_camera_id", "CAM-001"),
+                    "stream_url": getattr(self, "_rtsp_url", ""),
+                }
+            self._stream_source = "rtsp"
+            self._rtsp_url = clean_url
+            self._rtsp_camera_id = camera_id.strip() or "CAM-013"
+            self._camera_available = False
+            self._last_error = "Connecting"
+            from .stream_manager import stream_manager
+            stream_manager.get_or_create_worker(self._rtsp_camera_id, self._rtsp_url)
+            logger.info("[Vision] Switched camera stream source to: RTSP (%s, URL: %s)", self._rtsp_camera_id, self._rtsp_url)
         elif source == "webcam" or source == "local":
             self._stream_source = "webcam"
-            self._open_camera()
+            self._camera_reconnect.set()
             logger.info("[Vision] Switched camera stream source to: LOCAL WEBCAM")
-        return {"source": self._stream_source, "available": self._camera_available}
+        return {
+            "source": self._stream_source,
+            "available": self._camera_available,
+            "camera_id": getattr(self, "_rtsp_camera_id", "CAM-001"),
+            "stream_url": getattr(self, "_rtsp_url", ""),
+        }
 
     def reconnect(self) -> None:
         logger.info("Triggering camera device re-scan...")
-        self._open_camera()
+        self._stream_source = "webcam"
+        self._camera_reconnect.set()
 
     def _release(self) -> None:
         self._capture_running.clear()

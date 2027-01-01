@@ -1,9 +1,12 @@
 """Camera streaming, control, tracking settings, and diagnostic endpoints."""
 import asyncio
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, Body
+import logging
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, Body, Request, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 from ..vision import vision_worker
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/camera", tags=["camera"])
 
@@ -22,18 +25,69 @@ class ModelSelectPayload(BaseModel):
 
 
 class SourceSelectPayload(BaseModel):
-    source: str = "webcam"  # webcam | patrol | url
+    source: str = "webcam"  # webcam | patrol | rtsp
     url: str = ""
+    camera_id: str = ""
 
 
 class BorderBoundaryPayload(BaseModel):
     border_pct: float = Field(default=50.0, ge=5.0, le=95.0)
 
 
+class BrowserSessionPayload(BaseModel):
+    session_id: str
+    camera_id: str = "CAM-001"
+
+
+@router.post("/browser-session/start", status_code=204)
+async def start_browser_camera_session(payload: BrowserSessionPayload):
+    try:
+        await asyncio.to_thread(vision_worker.start_browser_session, payload.session_id, payload.camera_id)
+    except RuntimeError as exc:
+        logger.warning("[Camera] browser session rejected 409 camera=%s session=%s reason=%s", payload.camera_id, payload.session_id[:8], exc)
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/browser-session/stop", status_code=204)
+async def stop_browser_camera_session(payload: BrowserSessionPayload):
+    await asyncio.to_thread(vision_worker.stop_browser_session, payload.session_id, payload.camera_id)
+
+
+@router.post("/browser-frame", status_code=204)
+async def browser_camera_frame(request: Request):
+    """Ingest one ordered latest webcam frame captured by the browser."""
+    if request.headers.get("content-type", "").split(";", 1)[0] not in {"image/jpeg", "image/webp"}:
+        raise HTTPException(415, "Browser camera frame must be JPEG or WEBP")
+    data = await request.body()
+    if not data or len(data) > 2 * 1024 * 1024:
+        raise HTTPException(413, "Browser camera frame must be between 1 byte and 2 MB")
+    import cv2
+    import numpy as np
+    frame = await asyncio.to_thread(cv2.imdecode, np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(400, "Could not decode browser camera frame")
+    session_id = request.headers.get("x-camera-session-id", "")
+    camera_id = request.headers.get("x-camera-id", "")
+    try:
+        sequence = int(request.headers.get("x-camera-frame-sequence", "-1"))
+        captured_at = float(request.headers.get("x-camera-captured-at", "0")) or None
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid browser camera frame metadata") from exc
+    try:
+        vision_worker.ingest_browser_frame(frame, session_id, sequence, captured_at, camera_id)
+    except RuntimeError as exc:
+        logger.warning("[Camera] browser frame rejected 409 camera=%s session=%s sequence=%s reason=%s", camera_id or "-", session_id[:8] or "-", sequence, exc)
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.get("/video_feed")
 async def video_feed():
     """
-    MJPEG live stream for CAM-001 (Local Laptop Camera).
+    MJPEG live stream for CAM-001 (Local Laptop Camera or active RTSP/Patrol feed).
     Zero queue-lag direct JPEG buffer polling at ~30 FPS.
     """
     async def frames():
@@ -81,7 +135,17 @@ async def video_feed():
 @router.get("/status")
 async def camera_status():
     """Returns camera state, counts, active detections, and diagnostics."""
-    return JSONResponse(vision_worker.diagnostics)
+    diag = dict(vision_worker.diagnostics)
+    from ..stream_manager import stream_manager
+    active_cam_id = getattr(vision_worker, "_rtsp_camera_id", "") or "CAM-013"
+    st = stream_manager.get_worker_status(active_cam_id)
+    diag["rtsp_configured"] = st.get("rtsp_configured", False)
+    diag["connected"] = st.get("connected", False) if diag.get("stream_source") == "rtsp" else vision_worker.camera_available
+    diag["last_frame_received"] = st.get("last_frame_received")
+    diag["frame_width"] = st.get("frame_width", 0) or vision_worker.metadata.get("frame_width", 1280)
+    diag["frame_height"] = st.get("frame_height", 0) or vision_worker.metadata.get("frame_height", 720)
+    diag["reconnection_status"] = st.get("reconnection_status", "Active")
+    return JSONResponse(diag)
 
 
 @router.get("/diagnostics")
@@ -92,12 +156,14 @@ async def camera_diagnostics():
 
 @router.post("/source")
 async def set_camera_source(payload: SourceSelectPayload):
-    """Switch stream source between local webcam ('webcam') and test patrol feed ('patrol')."""
-    res = vision_worker.set_source(payload.source, payload.url)
+    """Switch stream source between local webcam ('webcam'), patrol simulation ('patrol'), or remote RTSP ('rtsp')."""
+    res = await asyncio.to_thread(vision_worker.set_source, payload.source, payload.url, payload.camera_id)
     return {
         "success": True,
         "source": res.get("source"),
         "available": res.get("available"),
+        "camera_id": res.get("camera_id"),
+        "stream_url": res.get("stream_url"),
     }
 
 
@@ -194,7 +260,7 @@ async def camera_ws(websocket: WebSocket):
             jpeg = vision_worker._jpeg
             if jpeg is not None and jpeg is not last_jpeg:
                 last_jpeg = jpeg
-                await websocket.send_bytes(jpeg)
+                await asyncio.wait_for(websocket.send_bytes(jpeg), timeout=5)
             await asyncio.sleep(_MJPEG_FRAME_INTERVAL)
-    except (WebSocketDisconnect, asyncio.CancelledError):
+    except (WebSocketDisconnect, asyncio.CancelledError, asyncio.TimeoutError, RuntimeError):
         pass

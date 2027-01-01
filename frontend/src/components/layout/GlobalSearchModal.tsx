@@ -29,11 +29,17 @@ export const GlobalSearchModal: React.FC = () => {
   const q = query.toLowerCase().trim();
 
   const matchedCameras = cameras.filter(
-    c => c.id.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.location.toLowerCase().includes(q) || c.sector.toLowerCase().includes(q)
+    c => (c.id || '').toLowerCase().includes(q) || 
+         (c.name || '').toLowerCase().includes(q) || 
+         (c.location || '').toLowerCase().includes(q) || 
+         (c.sector || '').toLowerCase().includes(q)
   ).slice(0, 5);
 
   const matchedAlerts = alerts.filter(
-    a => a.id.toLowerCase().includes(q) || a.alertType.toLowerCase().includes(q) || a.camera.toLowerCase().includes(q) || (a.trackingId && a.trackingId.toLowerCase().includes(q))
+    a => (a.id || '').toLowerCase().includes(q) || 
+         (a.alertType || '').toLowerCase().includes(q) || 
+         (a.camera || '').toLowerCase().includes(q) || 
+         (a.trackingId ? a.trackingId.toLowerCase().includes(q) : false)
   ).slice(0, 4);
 
   const navigationMatches = [

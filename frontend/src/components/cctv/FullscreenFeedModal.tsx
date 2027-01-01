@@ -1,3 +1,4 @@
+import { api } from '../../api/apiClient';
 import React, { useState } from 'react';
 import { Camera } from '../../types/camera';
 import { PTZControls } from './PTZControls';
@@ -46,7 +47,7 @@ export const FullscreenFeedModal: React.FC<FullscreenFeedModalProps> = ({ camera
   const [isPausedByUser, setIsPausedByUser] = useState(false);
   const [isEditingUrl, setIsEditingUrl] = useState(false);
   const [streamUrlInput, setStreamUrlInput] = useState(
-    camera ? (camera.streamUrl || camera.rtspUrl || 'rtsp://100.77.252.59:8554/') : ''
+    camera ? (camera.streamUrl || camera.rtspUrl || '') : ''
   );
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -92,7 +93,7 @@ export const FullscreenFeedModal: React.FC<FullscreenFeedModalProps> = ({ camera
       setStreamKey(Date.now());
       setTimeout(() => {
         setIsReconnecting(false);
-        setStatusNotice('Connected · Streaming requested');
+        setStatusNotice('Connection requested; waiting for live frames');
         setTimeout(() => setStatusNotice(null), 2500);
       }, 700);
     } else {
@@ -286,7 +287,7 @@ export const FullscreenFeedModal: React.FC<FullscreenFeedModalProps> = ({ camera
               key={streamKey}
               src={streamSrc}
               alt="Live Surveillance Stream"
-              className="absolute inset-0 w-full h-full object-cover"
+              className="absolute inset-0 w-full h-full object-contain"
               style={{ transform: (camera.id === 'CAM-001' && isFlipped) ? 'scaleX(-1)' : 'none' }}
               onError={(e) => { (e.target as HTMLImageElement).style.opacity = '0.4'; }}
               onLoad={(e) => { (e.target as HTMLImageElement).style.opacity = '1'; }}
@@ -505,7 +506,7 @@ export const FullscreenFeedModal: React.FC<FullscreenFeedModalProps> = ({ camera
               </div>
             ) : (
               <div className="mt-2 p-2 bg-[#0B111A] rounded border border-[#243241] text-[10px] text-cyan-300 break-all select-all font-mono">
-                {camera.streamUrl || camera.rtspUrl || 'rtsp://100.77.252.59:8554/'}
+                {camera.streamUrl || camera.rtspUrl || ''}
               </div>
             )}
 

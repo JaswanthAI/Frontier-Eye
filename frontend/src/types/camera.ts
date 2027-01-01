@@ -36,6 +36,8 @@ export interface BoundingBox {
 }
 
 export interface Camera {
+  connectionState?: string;
+  connectionError?: string;
   id: string;
   name: string;
   location: string;

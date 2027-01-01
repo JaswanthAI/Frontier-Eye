@@ -35,7 +35,7 @@ const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
 const THEME_CYCLE: ThemeMode[] = ["dark", "light", "system"];
 
 export const Header: React.FC = () => {
-  const { alerts, cameras, soundEnabled, setSoundEnabled, triggerSoundPing, setSearchOpen, timeIST, dateIST, timeUTC, dateUTC } = useSurveillance();
+  const { alerts, cameras, soundEnabled, setSoundEnabled, triggerSoundPing, setSearchOpen, timeIST, dateIST, timeUTC, dateUTC, setCurrentPage } = useSurveillance();
   const { user, logout } = useAuth();
   const { theme, setTheme } = useTheme();
   const [showUserMenu, setShowUserMenu] = useState(false);
@@ -219,7 +219,12 @@ export const Header: React.FC = () => {
       </button>
 
       {/* ── Alert Bell ────────────────────────────────── */}
-      <button className="relative btn btn-ghost p-2" style={{ color: "var(--text-muted)" }}>
+      <button
+        onClick={() => setCurrentPage('alerts')}
+        className="relative btn btn-ghost p-2"
+        style={{ color: "var(--text-muted)" }}
+        title="View Alerts & Incident Triage"
+      >
         <Bell className="w-4 h-4" />
         {unreadAlerts > 0 && (
           <span

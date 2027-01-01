@@ -1,3 +1,4 @@
+import { api } from '../../api/apiClient';
 import React, { useState } from 'react';
 import { Camera, BoundingBox } from '../../types/camera';
 import { PTZControls } from './PTZControls';
@@ -95,14 +96,13 @@ export const CameraFeedCard: React.FC<CameraFeedCardProps> = ({
     }
   };
 
-  const handleSnapshot = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setIsSnapshotting(true);
-    setSnapshotMessage(`SNAPSHOT SAVED: ${camera.id}_${Date.now()}.png`);
-    setTimeout(() => {
-      setIsSnapshotting(false);
-      setTimeout(() => setSnapshotMessage(null), 2500);
-    }, 200);
+  const handleSnapshot = async (e: React.MouseEvent) => {
+    e.stopPropagation(); setIsSnapshotting(true);
+    try {
+      const result = await api.post<{ snapshot_url: string }>(`/cameras/${encodeURIComponent(camera.id)}/snapshot`, {});
+      setSnapshotMessage(`Snapshot saved: ${result.snapshot_url}`);
+    } catch (err) { setSnapshotMessage(err instanceof Error ? err.message : 'Snapshot failed'); }
+    finally { setIsSnapshotting(false); }
   };
 
   const handlePanTilt = (direction: string) => {
@@ -264,7 +264,7 @@ export const CameraFeedCard: React.FC<CameraFeedCardProps> = ({
               <img
                 key={streamKey} src={`/api/camera/video_feed?t=${streamKey}`}
                 alt="Live MJPEG"
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-contain"
                 style={{ transform: isFlipped ? 'scaleX(-1)' : 'none' }}
                 onError={e => {
                   const t = e.target as HTMLImageElement;
@@ -274,15 +274,15 @@ export const CameraFeedCard: React.FC<CameraFeedCardProps> = ({
               />
             )}
             {/* Remote RTSP or External Stream via Backend Stream Manager */}
-            {camera.id !== 'CAM-001' && (camera.streamUrl || camera.rtspUrl || camera.status === 'ONLINE') && (
+            {camera.id !== 'CAM-001' && camera.status === 'ONLINE' && (
               <img
                 key={streamKey} src={`/api/cameras/${encodeURIComponent(camera.id)}/stream?t=${streamKey}`}
                 alt={camera.name}
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-contain"
                 onError={e => {
                   const t = e.target as HTMLImageElement;
                   t.style.opacity = '0.3';
-                  setTimeout(() => { t.src = `/api/cameras/${camera.id}/stream?t=${Date.now()}`; t.style.opacity = '1'; }, 3000);
+                  setTimeout(() => { t.src = `/api/cameras/${encodeURIComponent(camera.id)}/stream?t=${Date.now()}`; t.style.opacity = '1'; }, 3000);
                 }}
               />
             )}
@@ -314,7 +314,7 @@ export const CameraFeedCard: React.FC<CameraFeedCardProps> = ({
             )}
 
             {/* AI Bounding Boxes */}
-            {showAIOverlays && camera.detections.map(det => {
+            {showAIOverlays && (camera.detections || []).map(det => {
               const isDetThreat   = det.type === 'threat';
               const isDetVehicle  = det.type === 'vehicle';
               const isDetPerson   = det.type === 'person';

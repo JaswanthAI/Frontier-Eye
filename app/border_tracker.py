@@ -405,12 +405,15 @@ class BorderRegionTracker:
         return events
 
 
-# Global tracker singleton for CAM-001
-_cam001_tracker = BorderRegionTracker("CAM-001", border_pct=50.0, terrain_mode="PLAIN")
+# Global tracker registry per camera
+_camera_trackers: dict[str, BorderRegionTracker] = {}
 
 
-def get_tracker(camera_id: str = "CAM-001") -> BorderRegionTracker:
-    return _cam001_tracker
+def get_tracker(camera_id: str = "CAM-001", border_pct: float = 50.0) -> BorderRegionTracker:
+    cid = camera_id.strip()
+    if cid not in _camera_trackers:
+        _camera_trackers[cid] = BorderRegionTracker(cid, border_pct=border_pct, terrain_mode="PLAIN")
+    return _camera_trackers[cid]
 
 
 async def persist_threat_event(event: dict) -> None:
